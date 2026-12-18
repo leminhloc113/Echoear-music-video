@@ -1,4 +1,4 @@
-name: Build EchoEar Music Screen (official v2.6.0) - v2
+name: Build EchoEar Music Screen (official v2.6.0) - v10
 
 on:
   workflow_dispatch:
@@ -21,7 +21,7 @@ jobs:
           git fetch -q --depth 1 https://github.com/78/xiaozhi-esp32 4de00aed740595a8713b01f8332b9b2cf30685bc
           git checkout -q FETCH_HEAD
 
-      - name: Generate Vietnamese fonts (LVGL)
+      - name: Generate Vietnamese fonts (LVGL, compiled as C files)
         shell: bash
         working-directory: src
         run: |
@@ -30,20 +30,20 @@ jobs:
           curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
           apt-get install -y -qq nodejs
           npm install -g lv_font_conv
-          OUT=main/display/lvgl_display/music_fonts.inc
-          : > "$OUT"
+          DIR=main/display/lvgl_display
           RANGES="-r 0x20-0x7E -r 0xA0-0x17F -r 0x1A0-0x1A1 -r 0x1AF-0x1B0 -r 0x1EA0-0x1EF9 -r 0x2013-0x2014 -r 0x2018-0x201D"
           gen() {
             name=$1; ttf=$2; size=$3
+            # Plain C file (NOT included from C++): lv_font_conv writes the struct fields in an order that
+            # g++ rejects for LVGL 9.5 ("designator order ... static_bitmap"), gcc accepts it.
             lv_font_conv --font "$ttf" $RANGES --size "$size" --bpp 4 --no-compress --no-kerning \
-              --format lvgl --lv-include lvgl.h --lv-font-name "music_font_$name" -o "/tmp/$name.c"
-            sed -i '/#include "lvgl.h"/d;/#include "lvgl\/lvgl.h"/d' "/tmp/$name.c"
-            { echo "namespace mf_$name {"; cat "/tmp/$name.c"; echo "}  // namespace mf_$name"; } >> "$OUT"
+              --format lvgl --lv-include lvgl.h --lv-font-name "music_font_$name" -o "$DIR/music_font_$name.c"
+            test -s "$DIR/music_font_$name.c"
           }
           gen title  /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf 22
           gen artist /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf 18
           gen time   /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf 16
-          ls -l "$OUT"
+          ls -l "$DIR"/music_font_*.c
 
       - name: Add music player, spectrum, cover and video screen
         shell: bash
@@ -67,14 +67,42 @@ jobs:
           #include <atomic>
           #include <cstddef>
           #include <cstdint>
+          #include <string>
           #include <esp_heap_caps.h>
 
           namespace music_media {
 
+          // Current music / radio session. Only touched from the main task (Application::Run).
+          // It lets the device leave the music screen to chat and come back to the same song afterwards.
+          struct Session {
+              bool active = false;          // a song / radio is playing through the notification player
+              bool resume_pending = false;  // interrupted by a chat: resume when the conversation is over
+              bool saw_speaking = false;    // the assistant answered during the interruption
+              bool heard_voice = false;     // the user spoke during the interruption
+              bool close_tried = false;     // already asked the server connection to close
+              std::string url;              // stream url WITHOUT the ?ss= offset
+              std::string video_url;
+              std::string title;
+              std::string artist;
+              std::string source;
+              int duration = 0;             // seconds, 0 = live radio
+              bool video = false;
+              int base_sec = 0;             // offset (seconds) the current stream was started from
+              int resume_sec = 0;           // position to resume from
+              int quiet_ticks = 0;
+              int wait_ticks = 0;
+          };
+          inline Session& Sess() { static Session s; return s; }
+          inline std::atomic<int>& ResumeOffsetSec() { static std::atomic<int> v{0}; return v; }      // read by the music screen
+          inline std::atomic<uint32_t>& PlayPosMs() { static std::atomic<uint32_t> v{0}; return v; }   // position inside the stream
+          inline std::atomic<bool>& ResumeCancel() { static std::atomic<bool> v{false}; return v; }    // user asked for something else
+          using VideoLaunchFn = void (*)(const std::string& url);
+          inline VideoLaunchFn& VideoLauncher() { static VideoLaunchFn f = nullptr; return f; }
+
           constexpr int kCoverW = 360;
           constexpr int kCoverH = 360;
           constexpr int kVideoW = 240;
-          constexpr int kVideoH = 136;  // 16:9, must match VIDEO_H in music_server.py
+          constexpr int kVideoH = 240;
           constexpr size_t kCoverBytes = static_cast<size_t>(kCoverW) * kCoverH * 2;  // RGB565
           constexpr size_t kVideoBytes = static_cast<size_t>(kVideoW) * kVideoH * 2;  // RGB565
 
@@ -106,32 +134,189 @@ jobs:
 
               // Music playback (Ogg/Opus over HTTP) through the notification player
               void StartMusicUrl(std::string audio_url, std::string title, std::string artist, int duration,
-                                 std::string source, bool video);
+                                 std::string source, bool video, std::string video_url);
+              void StartMusicNow(std::string audio_url, std::string title, std::string artist, int duration,
+                                 std::string source, bool video, std::string video_url, int start_sec);
               void StopMusic();
               void CloseAudioChannelForMusic();
               bool IsMusicBusy() const { return notify_player_.IsBusy(); }
+
+              // Touch / wake word while music is playing: remember the position, talk, then resume the song
+              void TouchChat();
+              void InterruptMusicForChat();
+              void MusicResumeTick();
+              void ResumeMusicNow();
           """)
           h.write_text(s, encoding="utf-8")
 
           # ---- application.cc: implementations ----
           c = main / "application.cc"
           s = c.read_text(encoding="utf-8")
-          s += """
+          s += r"""
 
+          // ---------------------------------------------------------------- music: start / stop / resume
           void Application::StartMusicUrl(std::string audio_url, std::string title, std::string artist, int duration,
-                                          std::string source, bool video) {
+                                          std::string source, bool video, std::string video_url) {
               Schedule([this, url = std::move(audio_url), title = std::move(title), artist = std::move(artist),
-                        duration, source = std::move(source), video]() mutable {
-                  StartNotification(std::move(url), std::vector<NotifySubtitle>());
-                  if (GetDeviceState() == kDeviceStateNotifying) {
-                      Board::GetInstance().GetDisplay()->ShowMusicScreen(title.c_str(), artist.c_str(), duration,
-                                                                         source.c_str(), video);
-                  }
+                        duration, source = std::move(source), video, video_url = std::move(video_url)]() mutable {
+                  StartMusicNow(std::move(url), std::move(title), std::move(artist), duration, std::move(source), video,
+                                std::move(video_url), 0);
               });
           }
 
-          void Application::StopMusic() {
+          // Main task only. start_sec > 0 resumes a song from that position (server side ?ss=).
+          void Application::StartMusicNow(std::string audio_url, std::string title, std::string artist, int duration,
+                                          std::string source, bool video, std::string video_url, int start_sec) {
+              auto& s = music_media::Sess();
+              s.resume_pending = false;
+              if (start_sec < 0 || duration <= 0) {
+                  start_sec = 0;  // live radio cannot seek
+              }
+              std::string play_url = audio_url;
+              std::string vurl = video_url;
+              if (start_sec > 0) {
+                  play_url += (play_url.find('?') == std::string::npos ? "?ss=" : "&ss=") + std::to_string(start_sec);
+                  if (!vurl.empty()) {
+                      vurl += (vurl.find('?') == std::string::npos ? "?ss=" : "&ss=") + std::to_string(start_sec);
+                  }
+              }
+              music_media::PlayPosMs().store(0);
+              music_media::ResumeOffsetSec().store(start_sec);
+              StartNotification(std::move(play_url), std::vector<NotifySubtitle>());
+              if (GetDeviceState() != kDeviceStateNotifying) {
+                  ESP_LOGW(TAG, "[music] could not start playback (state=%d)", static_cast<int>(GetDeviceState()));
+                  return;
+              }
+              s.active = true;
+              s.url = std::move(audio_url);
+              s.video_url = std::move(video_url);
+              s.title = title;
+              s.artist = artist;
+              s.source = source;
+              s.duration = duration;
+              s.video = video;
+              s.base_sec = start_sec;
+              Board::GetInstance().GetDisplay()->ShowMusicScreen(title.c_str(), artist.c_str(), duration, source.c_str(),
+                                                                 video);
+              if (video && !vurl.empty() && music_media::VideoLauncher() != nullptr) {
+                  music_media::VideoLauncher()(vurl);
+              }
+          }
+
+          // The user touched the screen (or called the wake word) while music was playing:
+          // remember where we are, so that the song can continue once the conversation is over.
+          void Application::InterruptMusicForChat() {
+              auto& s = music_media::Sess();
+              if (!s.active) {
+                  return;
+              }
+              const int pos = s.base_sec + static_cast<int>(music_media::PlayPosMs().load() / 1000);
+              s.active = false;
+              music_media::ResumeCancel().store(false);
+              if (GetDeviceState() != kDeviceStateNotifying) {
+                  // Safety net: the state drifted away from Notifying while the music kept going
+                  ESP_LOGW(TAG, "[music-touch] music screen up but state=%d, cleaning up", static_cast<int>(GetDeviceState()));
+                  notify_player_.Stop();
+                  audio_service_.ResetDecoder();
+                  Board::GetInstance().GetDisplay()->HideMusicScreen();
+              }
+              if (s.duration > 0 && pos >= s.duration - 3) {
+                  s.resume_pending = false;  // the song was about to finish anyway
+                  return;
+              }
+              s.resume_sec = pos;
+              s.resume_pending = true;
+              s.saw_speaking = false;
+              s.heard_voice = false;
+              s.close_tried = false;
+              s.quiet_ticks = 0;
+              s.wait_ticks = 0;
+              ESP_LOGI(TAG, "[music-touch] interrupted at %ds, will resume after the conversation", pos);
+          }
+
+          // Touch on the screen / button: leave the music screen, talk, music comes back afterwards.
+          void Application::TouchChat() {
               Schedule([this]() {
+                  ESP_LOGI(TAG, "[music-touch] touch: state=%d music=%d", static_cast<int>(GetDeviceState()),
+                           static_cast<int>(music_media::Sess().active));
+                  InterruptMusicForChat();
+                  HandleToggleChatEvent();
+              });
+          }
+
+          // Called once per second from the main loop.
+          void Application::MusicResumeTick() {
+              constexpr int kAfterAnswerSec = 4;   // silence after the assistant finished answering
+              constexpr int kNoSpeechSec = 15;     // user touched but said nothing
+              constexpr int kAfterVoiceSec = 30;   // user spoke, waiting for the assistant to answer
+              constexpr int kIdleSec = 2;          // conversation ended / connection closed
+              constexpr int kGiveUpSec = 300;
+
+              auto& s = music_media::Sess();
+              if (music_media::ResumeCancel().exchange(false)) {
+                  s.resume_pending = false;  // user asked for another song / stop
+              }
+              if (!s.resume_pending) {
+                  return;
+              }
+              s.wait_ticks++;
+              if (s.wait_ticks > kGiveUpSec) {
+                  s.resume_pending = false;
+                  return;
+              }
+              const auto state = GetDeviceState();
+              switch (state) {
+                  case kDeviceStateNotifying:  // something else is playing now
+                      s.resume_pending = false;
+                      return;
+                  case kDeviceStateSpeaking:
+                      s.saw_speaking = true;
+                      s.quiet_ticks = 0;
+                      break;
+                  case kDeviceStateListening:
+                      if (IsVoiceDetected()) {
+                          s.heard_voice = true;
+                          s.quiet_ticks = 0;
+                      } else {
+                          s.quiet_ticks++;
+                      }
+                      if (s.quiet_ticks >= (s.saw_speaking ? kAfterAnswerSec : (s.heard_voice ? kAfterVoiceSec : kNoSpeechSec))) {
+                          ResumeMusicNow();
+                      }
+                      break;
+                  case kDeviceStateIdle:
+                      s.quiet_ticks++;
+                      if (s.quiet_ticks >= kIdleSec) {
+                          ResumeMusicNow();
+                      }
+                      break;
+                  default:  // connecting, activating, ...
+                      s.quiet_ticks = 0;
+                      break;
+              }
+          }
+
+          void Application::ResumeMusicNow() {
+              auto& s = music_media::Sess();
+              if (GetDeviceState() != kDeviceStateIdle) {
+                  // leave the conversation first (retry every 3 s), the song starts when the device is idle
+                  if ((!s.close_tried || s.wait_ticks % 3 == 0) && protocol_ && protocol_->IsAudioChannelOpened()) {
+                      s.close_tried = true;
+                      protocol_->CloseAudioChannel();
+                  }
+                  return;
+              }
+              if (notify_player_.IsBusy()) {
+                  return;  // the previous stream is still shutting down
+              }
+              ESP_LOGI(TAG, "[music-touch] resuming '%s' from %ds", s.title.c_str(), s.resume_sec);
+              StartMusicNow(s.url, s.title, s.artist, s.duration, s.source, s.video, s.video_url, s.resume_sec);
+          }
+
+          void Application::StopMusic() {
+              music_media::ResumeCancel().store(true);
+              Schedule([this]() {
+                  music_media::Sess().resume_pending = false;
                   if (GetDeviceState() == kDeviceStateNotifying) {
                       StopNotification();
                   }
@@ -236,10 +421,8 @@ jobs:
                   return;
               }
               auto status = http->GetStatusCode();
-              ESP_LOGI(TAG, "Music video opened, status=%d", status ? *status : -1);
               if (status && *status == 200) {
                   int w = 0;
-                  int frames = 0;
                   while (music_media::VideoRun().load() && music_media::VideoGen().load() == gen) {
                       uint8_t* dst = music_media::VideoBuf(w);
                       size_t got = 0;
@@ -252,16 +435,11 @@ jobs:
                           got += static_cast<size_t>(*r);
                       }
                       if (got < music_media::kVideoBytes) {
-                          ESP_LOGW(TAG, "Music video ended: got %u of %u bytes after %d frames", (unsigned)got,
-                                   (unsigned)music_media::kVideoBytes, frames);
                           break;
                       }
                       music_media::VideoPub().store(w);
                       music_media::VideoSeq().fetch_add(1);
                       w = (w + 1) % 3;
-                      if (++frames <= 3 || frames % 50 == 0) {
-                          ESP_LOGI(TAG, "Music video frame %d", frames);
-                      }
                   }
               } else {
                   ESP_LOGE(TAG, "Music video failed, status=%d", status ? *status : -1);
@@ -378,14 +556,17 @@ jobs:
                   }
                   vTaskDelay(pdMS_TO_TICKS(200));
               }
-              app.StartMusicUrl(url, title, artist, duration, source, video);
-              if (video) {
-                  auto* varg = new std::string(MusicServerBase() + "/video/" + MusicUrlEncode(id) + ".rgb");
-                  if (xTaskCreate(MusicVideoTask, "music_video", 8192, varg, 3, nullptr) != pdPASS) {
-                      delete varg;
-                  }
-              }
+              // the video task is started by Application::StartMusicNow() right after the music screen is shown
+              app.StartMusicUrl(url, title, artist, duration, source, video,
+                                video ? MusicServerBase() + "/video/" + MusicUrlEncode(id) + ".rgb" : std::string());
               vTaskDelete(nullptr);
+          }
+
+          void LaunchMusicVideo(const std::string& url) {
+              auto* varg = new std::string(url);
+              if (xTaskCreate(MusicVideoTask, "music_video", 8192, varg, 3, nullptr) != pdPASS) {
+                  delete varg;
+              }
           }
           }  // namespace
 
@@ -394,12 +575,15 @@ jobs:
 
           # NOTE: self.music.set_server tool intentionally removed.
           tools = r'''
+              music_media::VideoLauncher() = &LaunchMusicVideo;
+
               AddTool("self.music.play_song",
                       "Play a song or music from the internet on the speaker. Use it when the user asks to "
                       "play, open or listen to a song, a singer or music. Pass the song name and singer "
                       "as the user said it. After calling, reply with one very short sentence only.",
                       PropertyList({Property("song_name", kPropertyTypeString)}),
                       [](const PropertyList& properties) -> ReturnValue {
+                          music_media::ResumeCancel().store(true);  // a new song replaces the interrupted one
                           auto* arg = new MusicReq{properties["song_name"].value<std::string>(), false};
                           if (xTaskCreate(MusicTask, "music_search", 8192, arg, 3, nullptr) != pdPASS) {
                               delete arg;
@@ -414,6 +598,7 @@ jobs:
                       "as the user said it. After calling, reply with one very short sentence only.",
                       PropertyList({Property("song_name", kPropertyTypeString)}),
                       [](const PropertyList& properties) -> ReturnValue {
+                          music_media::ResumeCancel().store(true);
                           auto* arg = new MusicReq{properties["song_name"].value<std::string>(), true};
                           if (xTaskCreate(MusicTask, "music_search", 8192, arg, 3, nullptr) != pdPASS) {
                               delete arg;
@@ -439,8 +624,60 @@ jobs:
           c = main / "application.cc"
           s = c.read_text(encoding="utf-8")
           s = sub(s, '    board.GetDisplay()->SetChatMessage("assistant", "");\n    board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);\n    if (GetDeviceState() == kDeviceStateNotifying) {',
-                  '    board.GetDisplay()->SetChatMessage("assistant", "");\n    board.GetDisplay()->HideMusicScreen();\n    board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);\n    if (GetDeviceState() == kDeviceStateNotifying) {')
+                  '    board.GetDisplay()->SetChatMessage("assistant", "");\n    board.GetDisplay()->HideMusicScreen();\n    music_media::Sess().active = false;\n    board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);\n    if (GetDeviceState() == kDeviceStateNotifying) {')
+
+          # ---- music_media.h include ----
+          s = sub(s, '#include "settings.h"\n', '#include "settings.h"\n#include "audio/music_media.h"\n')
+
+          # ---- track the playback position (needed to resume the song after a conversation) ----
+          s = sub(s, "        notify_player_.OnPlaybackProgress(playback_id, media_position_ms);\n",
+                  "        music_media::PlayPosMs().store(media_position_ms);\n"
+                  "        notify_player_.OnPlaybackProgress(playback_id, media_position_ms);\n")
+
+          # ---- once per second: resume the interrupted song when the conversation is over ----
+          s = sub(s, "            display->UpdateStatusBar();\n\n            // Print debug info every 10 seconds",
+                  "            display->UpdateStatusBar();\n            MusicResumeTick();\n\n            // Print debug info every 10 seconds")
+
+          # ---- ROOT CAUSE of 'touch does not return to the chatbot after ~4 minutes' ----
+          # The xiaozhi server closes the idle WebSocket after a while. The original callback then forces the device
+          # state to Idle even though the music is still playing (state Notifying): the music screen stays on top,
+          # the next touch only opens a new chat behind it. Keep the Notifying state while music plays.
+          s = sub(s, '    protocol_->OnAudioChannelClosed([this, &board]() {\n'
+                     '        board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);\n'
+                     '        Schedule([this]() {\n'
+                     '            auto display = Board::GetInstance().GetDisplay();\n'
+                     '            display->SetChatMessage("system", "");\n'
+                     '            SetDeviceState(kDeviceStateIdle);\n'
+                     '        });\n'
+                     '    });\n',
+                     '    protocol_->OnAudioChannelClosed([this, &board]() {\n'
+                     '        if (GetDeviceState() != kDeviceStateNotifying) {\n'
+                     '            board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);\n'
+                     '        }\n'
+                     '        Schedule([this]() {\n'
+                     '            if (GetDeviceState() == kDeviceStateNotifying) {\n'
+                     '                ESP_LOGI(TAG, "Audio channel closed while music is playing, keep playing");\n'
+                     '                return;\n'
+                     '            }\n'
+                     '            auto display = Board::GetInstance().GetDisplay();\n'
+                     '            display->SetChatMessage("system", "");\n'
+                     '            SetDeviceState(kDeviceStateIdle);\n'
+                     '        });\n'
+                     '    });\n')
+
+          # ---- wake word during music: remember the song, answer, then resume ----
+          s = sub(s, "    } else if (state == kDeviceStateNotifying) {\n        StopNotification();\n        BeginWakeWordInvoke(wake_word);\n",
+                  "    } else if (state == kDeviceStateNotifying) {\n        InterruptMusicForChat();\n        StopNotification();\n        BeginWakeWordInvoke(wake_word);\n")
           c.write_text(s, encoding="utf-8")
+
+          # ---- board: touch on the screen / boot button go through TouchChat() ----
+          v = main / "boards" / "espressif" / "esp-vocat" / "esp_vocat.cc"
+          s = v.read_text(encoding="utf-8")
+          s = sub(s, "                    } else {\n                        app.ToggleChatState();\n                    }",
+                  "                    } else {\n                        app.TouchChat();\n                    }")
+          s = sub(s, "            app.ToggleChatState();\n        });",
+                  "            app.TouchChat();\n        });")
+          v.write_text(s, encoding="utf-8")
 
           # ---- spectrum analyser (header only): 32 bands ----
           (main / "audio" / "music_spectrum.h").write_text(r"""#pragma once
@@ -454,6 +691,8 @@ jobs:
 
           constexpr int kBands = 36;
           constexpr int kFft = 1024;
+          // dB added per band index: >0 lifts treble (columns on the right), <0 favours bass (left columns only)
+          constexpr float kSpecTilt = -0.50f;
 
           struct Shared {
               std::atomic<bool> active{false};
@@ -556,10 +795,14 @@ jobs:
                       if (mag > peak) peak = mag;
                   }
                   float amp = peak / (kFft / 4.0f);
-                  float db = 20.0f * log10f(amp + 1e-6f) + b * 0.45f;
+                  // treble carries much less energy than bass: tilt the response so that higher
+                  // pitch lifts the columns further to the right, one after another
+                  float db = 20.0f * log10f(amp + 1e-6f) + b * kSpecTilt;
                   float v = (db + 65.0f) / 45.0f * 100.0f;
                   if (v < 0.0f) v = 0.0f;
                   if (v > 100.0f) v = 100.0f;
+                  // contrast curve: only real peaks reach the top, mid levels stay lower
+                  v = 100.0f * powf(v / 100.0f, 2.0f);
                   if (v > smooth[b]) {
                       smooth[b] = smooth[b] * 0.3f + v * 0.7f;
                   } else {
@@ -614,19 +857,30 @@ jobs:
           s += r"""
 
           // Vietnamese capable fonts generated by the workflow (DejaVu Sans, LVGL format)
-          #include "music_fonts.inc"
+          // Fonts are generated as separate C files (music_font_*.c): lv_font_conv emits designated initializers in an
+          // order that C++ rejects with LVGL 9.5, C accepts it.
+          extern "C" {
+          extern const lv_font_t music_font_title;
+          extern const lv_font_t music_font_artist;
+          extern const lv_font_t music_font_time;
+          }
 
           namespace {
 
-          constexpr int kSeg = 24;  // LED cells per spectrum column
+          constexpr int kHeightPct = 60;  // column height as % of the full spectrum area
+          constexpr int kSeg = 15;  // LED cells per spectrum column
+          // true  = scrolling spectrum: the newest level enters on the LEFT and travels to the RIGHT
+          // false = classic spectrum analyser (each column = one frequency band)
+          constexpr bool kScrollMode = false;
+          constexpr uint32_t kScrollStepMs = 60;  // time for the picture to move one column
+          constexpr uint32_t kTitleScrollSpeed = 10;   // px/s, song title marquee (default LVGL = 40)
+          constexpr uint32_t kArtistScrollSpeed = 14;  // px/s, singer marquee
 
           struct MusicUi {
               lv_obj_t* screen = nullptr;
               lv_obj_t* image = nullptr;
               lv_obj_t* dim = nullptr;
               lv_obj_t* vid = nullptr;
-              lv_obj_t* loading = nullptr;
-              uint32_t last_frame_tick = 0;
               lv_obj_t* shade = nullptr;
               lv_obj_t* spectrum = nullptr;
               lv_obj_t* title = nullptr;
@@ -650,6 +904,8 @@ jobs:
               int lit[music_spectrum::kBands] = {};
               float peak[music_spectrum::kBands] = {};
               int hold[music_spectrum::kBands] = {};
+              int hist[music_spectrum::kBands] = {};  // level history used by the scrolling mode
+              uint32_t shift_tick = 0;
           };
           MusicUi g_mu;
           lv_image_dsc_t g_cover_dsc;
@@ -693,7 +949,7 @@ jobs:
               const int n = music_spectrum::kBands;
               const int w = lv_area_get_width(&box);
               const int slot = w / n;
-              const int cell = (g_mu.sp_base - g_mu.sp_top) / kSeg;
+              const int cell = (g_mu.sp_base - g_mu.sp_top) * kHeightPct / 100 / kSeg;
               if (slot < 3 || cell < 3) {
                   return;
               }
@@ -753,13 +1009,8 @@ jobs:
 
               if (u.video) {
                   uint32_t seq = music_media::VideoSeq().load();
-                  if (u.loading != nullptr && seq == u.vid_seq && lv_tick_elaps(u.last_frame_tick) > 1200) {
-                      lv_obj_remove_flag(u.loading, LV_OBJ_FLAG_HIDDEN);  // no new frame for a while: buffering
-                  }
                   if (seq != u.vid_seq) {
                       u.vid_seq = seq;
-                      u.last_frame_tick = lv_tick_get();
-                      if (u.loading != nullptr) lv_obj_add_flag(u.loading, LV_OBJ_FLAG_HIDDEN);
                       int p = music_media::VideoPub().load() % 3;
                       uint8_t* buf = music_media::VideoBuf(p);
                       if (buf != nullptr && u.vid != nullptr) {
@@ -770,8 +1021,31 @@ jobs:
                       }
                   }
               } else {
+                  if (kScrollMode && lv_tick_elaps(u.shift_tick) >= kScrollStepMs) {
+                      u.shift_tick = lv_tick_get();
+                      int sum = 0;
+                      int mx = 0;
+                      for (int b = 0; b < music_spectrum::kBands; ++b) {
+                          int v = music_spectrum::shared().level[b].load(std::memory_order_relaxed);
+                          sum += v;
+                          if (v > mx) mx = v;
+                      }
+                      int e = (sum / music_spectrum::kBands) * 3 / 4 + mx / 4;
+                      e = e * 115 / 100;
+                      if (e > 100) e = 100;
+                      // everything moves one column to the right, the new level enters on the left
+                      for (int i = music_spectrum::kBands - 1; i > 0; --i) {
+                          u.hist[i] = u.hist[i - 1];
+                          u.peak[i] = u.peak[i - 1];
+                          u.hold[i] = u.hold[i - 1];
+                      }
+                      u.hist[0] = e;
+                      u.peak[0] = 0.0f;
+                      u.hold[0] = 0;
+                  }
                   for (int i = 0; i < music_spectrum::kBands; ++i) {
-                      int level = music_spectrum::shared().level[i].load(std::memory_order_relaxed);
+                      int level = kScrollMode ? u.hist[i]
+                                              : music_spectrum::shared().level[i].load(std::memory_order_relaxed);
                       int lit = (level * kSeg + 50) / 100;
                       if (lit > kSeg) lit = kSeg;
                       u.lit[i] = lit;
@@ -804,10 +1078,22 @@ jobs:
               }
           }
 
-          lv_obj_t* MakeLabel(lv_obj_t* parent, const lv_font_t* font, uint32_t color) {
+          // animation template shared by the marquee labels (waits 1.5 s, then scrolls forever)
+          lv_anim_t g_scroll_tpl;
+          bool g_scroll_tpl_ready = false;
+
+          lv_obj_t* MakeLabel(lv_obj_t* parent, const lv_font_t* font, uint32_t color, uint32_t speed) {
               lv_obj_t* l = lv_label_create(parent);
               lv_obj_set_width(l, LV_PCT(100));
               lv_label_set_long_mode(l, LV_LABEL_LONG_SCROLL_CIRCULAR);
+              if (!g_scroll_tpl_ready) {
+                  lv_anim_init(&g_scroll_tpl);
+                  lv_anim_set_delay(&g_scroll_tpl, 1500);
+                  lv_anim_set_repeat_count(&g_scroll_tpl, LV_ANIM_REPEAT_INFINITE);
+                  g_scroll_tpl_ready = true;
+              }
+              lv_obj_set_style_anim(l, &g_scroll_tpl, LV_PART_MAIN);
+              lv_obj_set_style_anim_duration(l, lv_anim_speed_clamped(speed, 300, 60000), LV_PART_MAIN);
               lv_obj_set_style_text_align(l, LV_TEXT_ALIGN_CENTER, 0);
               lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
               lv_obj_set_style_text_font(l, font, 0);
@@ -905,19 +1191,8 @@ jobs:
                   // video frames: drawn 1:1 (no scaling, much faster) in the centre of the round panel
                   u.vid = lv_image_create(u.screen);
                   lv_obj_set_size(u.vid, music_media::kVideoW, music_media::kVideoH);
-                  lv_obj_align(u.vid, LV_ALIGN_TOP_MID, 0, 52);  // 16:9 window above the text block
+                  lv_obj_align(u.vid, LV_ALIGN_CENTER, 0, 0);
                   lv_obj_add_flag(u.vid, LV_OBJ_FLAG_HIDDEN);
-
-                  // "Dang tai..." while the first frame has not arrived / the stream is buffering
-                  u.loading = MakeSmallLabel(u.screen, &mf_artist::music_font_artist, 0xFFFFFF);
-                  lv_label_set_text(u.loading, "Đang tải...");
-                  lv_obj_set_style_bg_color(u.loading, lv_color_hex(0x000000), 0);
-                  lv_obj_set_style_bg_opa(u.loading, LV_OPA_70, 0);
-                  lv_obj_set_style_radius(u.loading, 8, 0);
-                  lv_obj_set_style_pad_hor(u.loading, 10, 0);
-                  lv_obj_set_style_pad_ver(u.loading, 3, 0);
-                  lv_obj_align(u.loading, LV_ALIGN_TOP_MID, 0, 52 + music_media::kVideoH / 2 - 14);
-                  lv_obj_add_flag(u.loading, LV_OBJ_FLAG_HIDDEN);
 
                   // dark shade behind the text block at the bottom (readability)
                   u.shade = MakeBox(u.screen);
@@ -941,8 +1216,8 @@ jobs:
                   lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
                   lv_obj_set_flex_align(box, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
 
-                  u.title = MakeLabel(box, &mf_title::music_font_title, 0xFFD54F);    // yellow
-                  u.artist = MakeLabel(box, &mf_artist::music_font_artist, 0xFF80AB); // pink
+                  u.title = MakeLabel(box, &music_font_title, 0xFFD54F, kTitleScrollSpeed);    // yellow
+                  u.artist = MakeLabel(box, &music_font_artist, 0xFF80AB, kArtistScrollSpeed); // pink
 
                   u.track_w = width_ * 50 / 100;
                   u.track = lv_obj_create(box);
@@ -980,8 +1255,8 @@ jobs:
                   lv_obj_set_style_bg_opa(u.source_pill, LV_OPA_COVER, 0);
                   lv_obj_remove_flag(u.source_pill, LV_OBJ_FLAG_SCROLLABLE);
                   lv_obj_remove_flag(u.source_pill, LV_OBJ_FLAG_CLICKABLE);
-                  u.source_lbl = MakeSmallLabel(u.source_pill, &mf_time::music_font_time, 0xFFFFFF);
-                  u.time_lbl = MakeSmallLabel(row, &mf_time::music_font_time, 0x69F0AE);  // green
+                  u.source_lbl = MakeSmallLabel(u.source_pill, &music_font_time, 0xFFFFFF);
+                  u.time_lbl = MakeSmallLabel(row, &music_font_time, 0x69F0AE);  // green
               }
 
               lv_label_set_text(u.title, title != nullptr ? title : "");
@@ -989,7 +1264,8 @@ jobs:
               ApplySource(source);
               u.duration = duration_sec > 0 ? duration_sec : 0;
               u.last_sec = -1;
-              u.start_tick = lv_tick_get();
+              // when a song is resumed after a conversation the progress bar continues from the saved position
+              u.start_tick = lv_tick_get() - static_cast<uint32_t>(music_media::ResumeOffsetSec().load()) * 1000u;
               u.video = video;
               u.vid_seq = music_media::VideoSeq().load();
               lv_obj_set_width(u.fill, 0);
@@ -1002,7 +1278,9 @@ jobs:
                   u.lit[i] = 0;
                   u.peak[i] = 0.0f;
                   u.hold[i] = 0;
+                  u.hist[i] = 0;
               }
+              u.shift_tick = lv_tick_get();
 
               lv_obj_add_flag(u.vid, LV_OBJ_FLAG_HIDDEN);
               if (video) {
@@ -1010,14 +1288,9 @@ jobs:
                   lv_obj_add_flag(u.spectrum, LV_OBJ_FLAG_HIDDEN);
                   music_media::VideoGen().fetch_add(1);
                   music_media::VideoRun().store(true);
-                  u.last_frame_tick = lv_tick_get();
-                  lv_obj_remove_flag(u.loading, LV_OBJ_FLAG_HIDDEN);
-                  lv_obj_set_style_bg_opa(u.dim, LV_OPA_80, 0);  // darker backdrop around the video window
                   music_spectrum::shared().active.store(false, std::memory_order_relaxed);
               } else {
                   music_media::VideoRun().store(false);
-                  lv_obj_add_flag(u.loading, LV_OBJ_FLAG_HIDDEN);
-                  lv_obj_set_style_bg_opa(u.dim, LV_OPA_30, 0);
                   lv_obj_remove_flag(u.spectrum, LV_OBJ_FLAG_HIDDEN);
                   music_spectrum::Reset();
                   music_spectrum::shared().active.store(true, std::memory_order_relaxed);
@@ -1059,11 +1332,66 @@ jobs:
           """
           lc.write_text(s, encoding="utf-8")
 
+          # ---- subtitle: multi-line wrapped block (default style), replaced sentence by sentence ----
+          ld = main / "display" / "lcd_display.cc"
+          s = ld.read_text(encoding="utf-8")
+          a0 = s.index("#if CONFIG_USE_MULTILINE_CHAT_MESSAGE\n    /* Bottom bar - auto height")
+          a1 = s.index("#else\n    /* Top layer: Bottom bar - fixed height at bottom */", a0)
+          new_block = r"""#if CONFIG_USE_MULTILINE_CHAT_MESSAGE
+              /* Subtitle block: anchored in the lower third, grows upward when the text is long (up to ~2/3 of the screen height).
+                 The text is replaced by SetChatMessage() for every new sentence. */
+              bottom_bar_ = lv_obj_create(screen);
+              lv_obj_set_width(bottom_bar_, LV_HOR_RES * 90 / 100);
+              lv_obj_set_height(bottom_bar_, LV_SIZE_CONTENT);
+              lv_obj_set_style_max_height(bottom_bar_, LV_VER_RES * 66 / 100, 0);
+              lv_obj_set_style_radius(bottom_bar_, lvgl_theme->spacing(6), 0);
+              lv_obj_set_style_bg_color(bottom_bar_, lv_color_black(), 0);
+              lv_obj_set_style_bg_opa(bottom_bar_, LV_OPA_70, 0);
+              lv_obj_set_style_text_color(bottom_bar_, lv_color_white(), 0);
+              lv_obj_set_style_pad_all(bottom_bar_, lvgl_theme->spacing(4), 0);
+              lv_obj_set_style_border_width(bottom_bar_, 0, 0);
+              lv_obj_set_scrollbar_mode(bottom_bar_, LV_SCROLLBAR_MODE_OFF);
+              lv_obj_remove_flag(bottom_bar_, LV_OBJ_FLAG_SCROLLABLE);
+              lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, -(LV_VER_RES * 10 / 100));
+
+              chat_message_label_ = lv_label_create(bottom_bar_);
+              lv_label_set_text(chat_message_label_, "");
+              lv_obj_set_width(chat_message_label_, LV_HOR_RES * 90 / 100 - lvgl_theme->spacing(8));
+              lv_label_set_long_mode(chat_message_label_, LV_LABEL_LONG_WRAP);
+              lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_CENTER, 0);
+              lv_obj_set_style_text_color(chat_message_label_, lv_color_white(), 0);
+              lv_obj_align(chat_message_label_, LV_ALIGN_CENTER, 0, 0);
+              lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);  // Hide until there is content
+          """
+          s = s[:a0] + new_block + s[a1:]
+          s = sub(s,
+                  "    // Re-align bottom_bar_ after text change so it stays anchored to the bottom\n"
+                  "    // as its height adapts to the wrapped content.\n"
+                  "    if (bottom_bar_ != nullptr) {\n"
+                  "        lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, 0);\n"
+                  "    }\n",
+                  "    // Keep the subtitle block anchored in the lower third while its height follows the wrapped text.\n"
+                  "    if (bottom_bar_ != nullptr) {\n"
+                  "        lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, -(LV_VER_RES * 10 / 100));\n"
+                  "    }\n")
+          ld.write_text(s, encoding="utf-8")
+
+
+          # ---- build: compile the generated Vietnamese fonts as C files ----
+          cm = main / "CMakeLists.txt"
+          s = cm.read_text(encoding="utf-8")
+          s = sub(s, "idf_component_register(SRCS ${SOURCES}\n",
+                  'list(APPEND SOURCES "display/lvgl_display/music_font_title.c"\n'
+                  '                    "display/lvgl_display/music_font_artist.c"\n'
+                  '                    "display/lvgl_display/music_font_time.c")\n'
+                  "idf_component_register(SRCS ${SOURCES}\n")
+          cm.write_text(s, encoding="utf-8")
+
           # ---- board config: LVGL (default) message style, needed to draw the music screen ----
           import json
           cfg = main / "boards" / "espressif" / "esp-vocat" / "config.json"
           cj = json.loads(cfg.read_text())
-          cj["builds"][0]["sdkconfig_append"] = ["CONFIG_USE_DEFAULT_MESSAGE_STYLE=y"]
+          cj["builds"][0]["sdkconfig_append"] = ["CONFIG_USE_DEFAULT_MESSAGE_STYLE=y", "CONFIG_USE_MULTILINE_CHAT_MESSAGE=y"]
           cfg.write_text(json.dumps(cj, indent=4))
           print("patched OK")
           PYEOF
