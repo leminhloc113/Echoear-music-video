@@ -1,4 +1,4 @@
-name: Build EchoEar Music Screen (official v2.6.0) - v10
+name: Build EchoEar Music Screen (official v2.6.0) - v11 (Hi Lily, emote chatbot, 16:9 video)
 
 on:
   workflow_dispatch:
@@ -101,8 +101,8 @@ jobs:
 
           constexpr int kCoverW = 360;
           constexpr int kCoverH = 360;
-          constexpr int kVideoW = 240;
-          constexpr int kVideoH = 240;
+          constexpr int kVideoW = 256;   // 16:9, sent to the server as ?w=&h=
+          constexpr int kVideoH = 144;
           constexpr size_t kCoverBytes = static_cast<size_t>(kCoverW) * kCoverH * 2;  // RGB565
           constexpr size_t kVideoBytes = static_cast<size_t>(kVideoW) * kVideoH * 2;  // RGB565
 
@@ -247,7 +247,7 @@ jobs:
           // Called once per second from the main loop.
           void Application::MusicResumeTick() {
               constexpr int kAfterAnswerSec = 4;   // silence after the assistant finished answering
-              constexpr int kNoSpeechSec = 15;     // user touched but said nothing
+              constexpr int kNoSpeechSec = 5;      // user touched but said nothing
               constexpr int kAfterVoiceSec = 30;   // user spoke, waiting for the assistant to answer
               constexpr int kIdleSec = 2;          // conversation ended / connection closed
               constexpr int kGiveUpSec = 300;
@@ -400,6 +400,7 @@ jobs:
           }
 
           // Streams raw RGB565 video frames (kVideoW x kVideoH) from the server.
+          // Never touches the chat / device state: when the connection drops it reconnects from the current position.
           void MusicVideoTask(void* arg) {
               std::unique_ptr<std::string> url(static_cast<std::string*>(arg));
               // wait until the music screen was shown (it arms VideoRun)
@@ -412,39 +413,59 @@ jobs:
                   vTaskDelete(nullptr);
                   return;
               }
-              auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);
-              http->SetTimeout(30000);
-              auto opened = http->Open("GET", *url);
-              if (!opened) {
-                  ESP_LOGE(TAG, "Music video unreachable: %s", url->c_str());
-                  vTaskDelete(nullptr);
-                  return;
+              std::string base = *url;
+              size_t cut = base.find("&ss=");
+              if (cut == std::string::npos) {
+                  cut = base.find("?ss=");
               }
-              auto status = http->GetStatusCode();
-              if (status && *status == 200) {
-                  int w = 0;
-                  while (music_media::VideoRun().load() && music_media::VideoGen().load() == gen) {
-                      uint8_t* dst = music_media::VideoBuf(w);
-                      size_t got = 0;
-                      while (got < music_media::kVideoBytes && music_media::VideoRun().load() &&
-                             music_media::VideoGen().load() == gen) {
-                          auto r = http->Read(reinterpret_cast<char*>(dst) + got, music_media::kVideoBytes - got);
-                          if (!r || *r <= 0) {
-                              break;
+              if (cut != std::string::npos) {
+                  base.resize(cut);
+              }
+              std::string cur = *url;
+              int attempt = 0;
+              int w = 0;
+              while (music_media::VideoRun().load() && music_media::VideoGen().load() == gen && attempt < 8) {
+                  bool got_any = false;
+                  auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);
+                  http->SetTimeout(20000);
+                  if (http->Open("GET", cur)) {
+                      auto status = http->GetStatusCode();
+                      if (status && *status == 200) {
+                          while (music_media::VideoRun().load() && music_media::VideoGen().load() == gen) {
+                              uint8_t* dst = music_media::VideoBuf(w);
+                              size_t got = 0;
+                              while (got < music_media::kVideoBytes && music_media::VideoRun().load() &&
+                                     music_media::VideoGen().load() == gen) {
+                                  auto r = http->Read(reinterpret_cast<char*>(dst) + got, music_media::kVideoBytes - got);
+                                  if (!r || *r <= 0) {
+                                      break;
+                                  }
+                                  got += static_cast<size_t>(*r);
+                              }
+                              if (got < music_media::kVideoBytes) {
+                                  break;
+                              }
+                              got_any = true;
+                              music_media::VideoPub().store(w);
+                              music_media::VideoSeq().fetch_add(1);
+                              w = (w + 1) % 3;
                           }
-                          got += static_cast<size_t>(*r);
+                      } else {
+                          ESP_LOGE(TAG, "[video] server status=%d", status ? *status : -1);
                       }
-                      if (got < music_media::kVideoBytes) {
-                          break;
-                      }
-                      music_media::VideoPub().store(w);
-                      music_media::VideoSeq().fetch_add(1);
-                      w = (w + 1) % 3;
+                  } else {
+                      ESP_LOGE(TAG, "[video] server unreachable: %s", cur.c_str());
                   }
-              } else {
-                  ESP_LOGE(TAG, "Music video failed, status=%d", status ? *status : -1);
+                  http->Close();
+                  if (!music_media::VideoRun().load() || music_media::VideoGen().load() != gen) {
+                      break;
+                  }
+                  attempt = got_any ? 0 : attempt + 1;
+                  ESP_LOGW(TAG, "[video] stream ended, reconnecting (attempt %d)", attempt);
+                  vTaskDelay(pdMS_TO_TICKS(got_any ? 300 : 1500));
+                  int pos = music_media::Sess().base_sec + static_cast<int>(music_media::PlayPosMs().load() / 1000);
+                  cur = base + (base.find('?') == std::string::npos ? "?ss=" : "&ss=") + std::to_string(pos);
               }
-              http->Close();
               vTaskDelete(nullptr);
           }
 
@@ -558,7 +579,9 @@ jobs:
               }
               // the video task is started by Application::StartMusicNow() right after the music screen is shown
               app.StartMusicUrl(url, title, artist, duration, source, video,
-                                video ? MusicServerBase() + "/video/" + MusicUrlEncode(id) + ".rgb" : std::string());
+                                video ? MusicServerBase() + "/video/" + MusicUrlEncode(id) + ".rgb?w=" + std::to_string(music_media::kVideoW) +
+                                          "&h=" + std::to_string(music_media::kVideoH) + "&fps=4"
+                                : std::string());
               vTaskDelete(nullptr);
           }
 
@@ -850,10 +873,23 @@ jobs:
           lh.write_text(s, encoding="utf-8")
 
           # ---- lvgl_display.cc: music screen UI ----
-          lc = main / "display" / "lvgl_display" / "lvgl_display.cc"
-          s = lc.read_text(encoding="utf-8")
-          first_inc = s.index("#include")
-          s = s[:first_inc] + '#include <cctype>\n#include <cmath>\n#include <cstring>\n#include "../../audio/music_spectrum.h"\n#include "../../audio/music_media.h"\n' + s[first_inc:]
+          mu = main / "display" / "music_ui.cc"
+          (main / "display" / "music_ui.h").write_text("""#pragma once
+          namespace music_ui {
+          // Caller holds the LVGL lock of the display that owns the default lv_display.
+          void Show(int width, int height, const char* title, const char* artist, int duration_sec, const char* source,
+                    bool video);
+          void Hide();
+          }  // namespace music_ui
+          """, encoding="utf-8")
+          s = '''#include <lvgl.h>
+          #include <cctype>
+          #include <cmath>
+          #include <cstring>
+          #include "music_ui.h"
+          #include "../audio/music_spectrum.h"
+          #include "../audio/music_media.h"
+          '''
           s += r"""
 
           // Vietnamese capable fonts generated by the workflow (DejaVu Sans, LVGL format)
@@ -873,6 +909,7 @@ jobs:
           // false = classic spectrum analyser (each column = one frequency band)
           constexpr bool kScrollMode = false;
           constexpr uint32_t kScrollStepMs = 60;  // time for the picture to move one column
+          constexpr int kVidTop = 56;  // 16:9 video: y 56..200 keeps the corners of a 256 px wide frame inside the round panel
           constexpr uint32_t kTitleScrollSpeed = 10;   // px/s, song title marquee (default LVGL = 40)
           constexpr uint32_t kArtistScrollSpeed = 14;  // px/s, singer marquee
 
@@ -890,6 +927,10 @@ jobs:
               lv_obj_t* source_pill = nullptr;
               lv_obj_t* source_lbl = nullptr;
               lv_obj_t* time_lbl = nullptr;
+              lv_obj_t* box = nullptr;
+              lv_obj_t* row = nullptr;
+              lv_obj_t* toprow = nullptr;
+              lv_obj_t* loading = nullptr;
               lv_timer_t* timer = nullptr;
               int scr_w = 0;
               int scr_h = 0;
@@ -1018,6 +1059,7 @@ jobs:
                           lv_image_set_src(u.vid, &g_vid_dsc[p]);
                           lv_obj_invalidate(u.vid);
                           lv_obj_remove_flag(u.vid, LV_OBJ_FLAG_HIDDEN);
+                          if (u.loading != nullptr) lv_obj_add_flag(u.loading, LV_OBJ_FLAG_HIDDEN);
                       }
                   }
               } else {
@@ -1149,12 +1191,10 @@ jobs:
 
           }  // namespace
 
-          void LvglDisplay::ShowMusicScreen(const char* title, const char* artist, int duration_sec,
-                                            const char* source, bool video) {
-              DisplayLockGuard lock(this);
-              if (current_theme_ == nullptr) {
-                  return;
-              }
+          namespace music_ui {
+
+          void Show(int width_, int height_, const char* title, const char* artist, int duration_sec,
+                    const char* source, bool video) {
               MusicUi& u = g_mu;
 
               if (u.screen == nullptr) {
@@ -1191,7 +1231,7 @@ jobs:
                   // video frames: drawn 1:1 (no scaling, much faster) in the centre of the round panel
                   u.vid = lv_image_create(u.screen);
                   lv_obj_set_size(u.vid, music_media::kVideoW, music_media::kVideoH);
-                  lv_obj_align(u.vid, LV_ALIGN_CENTER, 0, 0);
+                  lv_obj_align(u.vid, LV_ALIGN_TOP_MID, 0, kVidTop);
                   lv_obj_add_flag(u.vid, LV_OBJ_FLAG_HIDDEN);
 
                   // dark shade behind the text block at the bottom (readability)
@@ -1209,6 +1249,7 @@ jobs:
 
                   // text block (flex column) pinned to the bottom: title / artist / progress / source + time
                   lv_obj_t* box = MakeBox(u.screen);
+                  u.box = box;
                   lv_obj_set_width(box, width_ * 76 / 100);
                   lv_obj_set_height(box, LV_SIZE_CONTENT);
                   lv_obj_align(box, LV_ALIGN_BOTTOM_MID, 0, -34);
@@ -1239,6 +1280,7 @@ jobs:
                   lv_obj_remove_flag(u.fill, LV_OBJ_FLAG_SCROLLABLE);
 
                   lv_obj_t* row = MakeBox(box);
+                  u.row = row;
                   lv_obj_set_size(row, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
                   lv_obj_set_style_pad_column(row, 10, 0);
                   lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
@@ -1257,6 +1299,20 @@ jobs:
                   lv_obj_remove_flag(u.source_pill, LV_OBJ_FLAG_CLICKABLE);
                   u.source_lbl = MakeSmallLabel(u.source_pill, &music_font_time, 0xFFFFFF);
                   u.time_lbl = MakeSmallLabel(row, &music_font_time, 0x69F0AE);  // green
+
+                  // video mode: badge + title in a row at the top of the round panel
+                  u.toprow = MakeBox(u.screen);
+                  lv_obj_set_size(u.toprow, width_ * 70 / 100, LV_SIZE_CONTENT);
+                  lv_obj_align(u.toprow, LV_ALIGN_TOP_MID, 0, 14);
+                  lv_obj_set_style_pad_column(u.toprow, 8, 0);
+                  lv_obj_set_flex_flow(u.toprow, LV_FLEX_FLOW_ROW);
+                  lv_obj_set_flex_align(u.toprow, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+                  lv_obj_add_flag(u.toprow, LV_OBJ_FLAG_HIDDEN);
+
+                  u.loading = MakeSmallLabel(u.screen, &music_font_time, 0x9E9E9E);
+                  lv_label_set_text(u.loading, "Đang tải video...");
+                  lv_obj_align(u.loading, LV_ALIGN_TOP_MID, 0, kVidTop + 62);
+                  lv_obj_add_flag(u.loading, LV_OBJ_FLAG_HIDDEN);
               }
 
               lv_label_set_text(u.title, title != nullptr ? title : "");
@@ -1284,19 +1340,36 @@ jobs:
 
               lv_obj_add_flag(u.vid, LV_OBJ_FLAG_HIDDEN);
               if (video) {
-                  // video mode: no spectrum, frames arrive from the video task (cover stays as background)
+                  // video mode: black background, badge + title on top, 16:9 picture, info below (no cover, no spectrum)
+                  lv_obj_set_parent(u.source_pill, u.toprow);
+                  lv_obj_move_to_index(u.source_pill, 0);
+                  lv_obj_set_parent(u.title, u.toprow);
+                  lv_obj_set_width(u.title, width_ * 70 / 100 - 84);
+                  lv_obj_remove_flag(u.toprow, LV_OBJ_FLAG_HIDDEN);
+                  lv_obj_align(u.box, LV_ALIGN_TOP_MID, 0, kVidTop + music_media::kVideoH + 10);
+                  lv_obj_remove_flag(u.loading, LV_OBJ_FLAG_HIDDEN);
+                  lv_obj_add_flag(u.shade, LV_OBJ_FLAG_HIDDEN);
                   lv_obj_add_flag(u.spectrum, LV_OBJ_FLAG_HIDDEN);
                   music_media::VideoGen().fetch_add(1);
                   music_media::VideoRun().store(true);
                   music_spectrum::shared().active.store(false, std::memory_order_relaxed);
               } else {
+                  lv_obj_set_parent(u.source_pill, u.row);
+                  lv_obj_move_to_index(u.source_pill, 0);
+                  lv_obj_set_parent(u.title, u.box);
+                  lv_obj_move_to_index(u.title, 0);
+                  lv_obj_set_width(u.title, LV_PCT(100));
+                  lv_obj_add_flag(u.toprow, LV_OBJ_FLAG_HIDDEN);
+                  lv_obj_add_flag(u.loading, LV_OBJ_FLAG_HIDDEN);
+                  lv_obj_align(u.box, LV_ALIGN_BOTTOM_MID, 0, -34);
+                  lv_obj_remove_flag(u.shade, LV_OBJ_FLAG_HIDDEN);
                   music_media::VideoRun().store(false);
                   lv_obj_remove_flag(u.spectrum, LV_OBJ_FLAG_HIDDEN);
                   music_spectrum::Reset();
                   music_spectrum::shared().active.store(true, std::memory_order_relaxed);
               }
-              // song cover as full screen background (both audio and video mode)
-              if (music_media::CoverReady().load() && music_media::CoverBuf() != nullptr) {
+              // song cover as full screen background (audio mode only; video mode stays black)
+              if (!video && music_media::CoverReady().load() && music_media::CoverBuf() != nullptr) {
                   InitDsc(g_cover_dsc, music_media::CoverBuf(), music_media::kCoverW, music_media::kCoverH);
                   lv_obj_invalidate(u.image);
                   lv_image_set_src(u.image, &g_cover_dsc);
@@ -1317,65 +1390,43 @@ jobs:
               }
           }
 
-          void LvglDisplay::HideMusicScreen() {
+          void Hide() {
               music_spectrum::shared().active.store(false, std::memory_order_relaxed);
               music_media::VideoRun().store(false);
               if (g_mu.screen == nullptr) {
                   return;
               }
-              DisplayLockGuard lock(this);
               lv_obj_add_flag(g_mu.screen, LV_OBJ_FLAG_HIDDEN);
               if (g_mu.timer != nullptr) {
                   lv_timer_pause(g_mu.timer);
               }
           }
+
+          }  // namespace music_ui
+          """
+          mu.write_text(s, encoding="utf-8")
+
+          # LVGL boards: thin wrappers
+          lc = main / "display" / "lvgl_display" / "lvgl_display.cc"
+          s = lc.read_text(encoding="utf-8")
+          first_inc = s.index("#include")
+          s = s[:first_inc] + '#include "../music_ui.h"\n' + s[first_inc:]
+          s += """
+          void LvglDisplay::ShowMusicScreen(const char* title, const char* artist, int duration_sec, const char* source,
+                                            bool video) {
+              DisplayLockGuard lock(this);
+              if (current_theme_ == nullptr) {
+                  return;
+              }
+              music_ui::Show(width_, height_, title, artist, duration_sec, source, video);
+          }
+
+          void LvglDisplay::HideMusicScreen() {
+              DisplayLockGuard lock(this);
+              music_ui::Hide();
+          }
           """
           lc.write_text(s, encoding="utf-8")
-
-          # ---- subtitle: multi-line wrapped block (default style), replaced sentence by sentence ----
-          ld = main / "display" / "lcd_display.cc"
-          s = ld.read_text(encoding="utf-8")
-          a0 = s.index("#if CONFIG_USE_MULTILINE_CHAT_MESSAGE\n    /* Bottom bar - auto height")
-          a1 = s.index("#else\n    /* Top layer: Bottom bar - fixed height at bottom */", a0)
-          new_block = r"""#if CONFIG_USE_MULTILINE_CHAT_MESSAGE
-              /* Subtitle block: anchored in the lower third, grows upward when the text is long (up to ~2/3 of the screen height).
-                 The text is replaced by SetChatMessage() for every new sentence. */
-              bottom_bar_ = lv_obj_create(screen);
-              lv_obj_set_width(bottom_bar_, LV_HOR_RES * 90 / 100);
-              lv_obj_set_height(bottom_bar_, LV_SIZE_CONTENT);
-              lv_obj_set_style_max_height(bottom_bar_, LV_VER_RES * 66 / 100, 0);
-              lv_obj_set_style_radius(bottom_bar_, lvgl_theme->spacing(6), 0);
-              lv_obj_set_style_bg_color(bottom_bar_, lv_color_black(), 0);
-              lv_obj_set_style_bg_opa(bottom_bar_, LV_OPA_70, 0);
-              lv_obj_set_style_text_color(bottom_bar_, lv_color_white(), 0);
-              lv_obj_set_style_pad_all(bottom_bar_, lvgl_theme->spacing(4), 0);
-              lv_obj_set_style_border_width(bottom_bar_, 0, 0);
-              lv_obj_set_scrollbar_mode(bottom_bar_, LV_SCROLLBAR_MODE_OFF);
-              lv_obj_remove_flag(bottom_bar_, LV_OBJ_FLAG_SCROLLABLE);
-              lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, -(LV_VER_RES * 10 / 100));
-
-              chat_message_label_ = lv_label_create(bottom_bar_);
-              lv_label_set_text(chat_message_label_, "");
-              lv_obj_set_width(chat_message_label_, LV_HOR_RES * 90 / 100 - lvgl_theme->spacing(8));
-              lv_label_set_long_mode(chat_message_label_, LV_LABEL_LONG_WRAP);
-              lv_obj_set_style_text_align(chat_message_label_, LV_TEXT_ALIGN_CENTER, 0);
-              lv_obj_set_style_text_color(chat_message_label_, lv_color_white(), 0);
-              lv_obj_align(chat_message_label_, LV_ALIGN_CENTER, 0, 0);
-              lv_obj_add_flag(bottom_bar_, LV_OBJ_FLAG_HIDDEN);  // Hide until there is content
-          """
-          s = s[:a0] + new_block + s[a1:]
-          s = sub(s,
-                  "    // Re-align bottom_bar_ after text change so it stays anchored to the bottom\n"
-                  "    // as its height adapts to the wrapped content.\n"
-                  "    if (bottom_bar_ != nullptr) {\n"
-                  "        lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, 0);\n"
-                  "    }\n",
-                  "    // Keep the subtitle block anchored in the lower third while its height follows the wrapped text.\n"
-                  "    if (bottom_bar_ != nullptr) {\n"
-                  "        lv_obj_align(bottom_bar_, LV_ALIGN_BOTTOM_MID, 0, -(LV_VER_RES * 10 / 100));\n"
-                  "    }\n")
-          ld.write_text(s, encoding="utf-8")
-
 
           # ---- build: compile the generated Vietnamese fonts as C files ----
           cm = main / "CMakeLists.txt"
@@ -1383,16 +1434,164 @@ jobs:
           s = sub(s, "idf_component_register(SRCS ${SOURCES}\n",
                   'list(APPEND SOURCES "display/lvgl_display/music_font_title.c"\n'
                   '                    "display/lvgl_display/music_font_artist.c"\n'
-                  '                    "display/lvgl_display/music_font_time.c")\n'
+                  '                    "display/lvgl_display/music_font_time.c"\n'
+                  '                    "display/music_ui.cc")\n'
                   "idf_component_register(SRCS ${SOURCES}\n")
           cm.write_text(s, encoding="utf-8")
 
-          # ---- board config: LVGL (default) message style, needed to draw the music screen ----
-          import json
-          cfg = main / "boards" / "espressif" / "esp-vocat" / "config.json"
-          cj = json.loads(cfg.read_text())
-          cj["builds"][0]["sdkconfig_append"] = ["CONFIG_USE_DEFAULT_MESSAGE_STYLE=y", "CONFIG_USE_MULTILINE_CHAT_MESSAGE=y"]
-          cfg.write_text(json.dumps(cj, indent=4))
+
+          # ---- microphone: higher input gain so the wake word is heard over the music (ES7210 max 37.5 dB, default 30) ----
+          vc = main / "boards" / "espressif" / "esp-vocat" / "esp_vocat.cc"
+          s = vc.read_text(encoding="utf-8")
+          s = sub(s, "            AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8311_ADDR, AUDIO_CODEC_ES7210_ADDR,\n            AUDIO_INPUT_REFERENCE);",
+                  "            AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8311_ADDR, AUDIO_CODEC_ES7210_ADDR,\n            AUDIO_INPUT_REFERENCE, 36.0f);")
+          vc.write_text(s, encoding="utf-8")
+
+          # ---- emote display (original cat-eye chatbot): the music / video screen is drawn by a private LVGL instance ----
+          eh = main / "display" / "emote_display.h"
+          s = eh.read_text(encoding="utf-8")
+          s = sub(s, "    void RefreshAll();\n",
+                  "    void RefreshAll();\n\n"
+                  "    virtual void ShowMusicScreen(const char* title, const char* artist, int duration_sec, const char* source,\n"
+                  "                                 bool video) override;\n"
+                  "    virtual void HideMusicScreen() override;\n")
+          s = sub(s, "    emote_handle_t emote_handle_ = nullptr;\n",
+                  "    emote_handle_t emote_handle_ = nullptr;\n"
+                  "    esp_lcd_panel_handle_t panel_ = nullptr;\n"
+                  "    int panel_w_ = 0;\n"
+                  "    int panel_h_ = 0;\n")
+          eh.write_text(s, encoding="utf-8")
+
+          ec = main / "display" / "emote_display.cc"
+          s = ec.read_text(encoding="utf-8")
+          s = sub(s, '#include "gfx.h"\n',
+                  '#include "gfx.h"\n#include "music_ui.h"\n#include <freertos/semphr.h>\n#include <esp_heap_caps.h>\n')
+          # flush ownership: emote engine (default) or the private LVGL music screen
+          s = sub(s, "static bool OnFlushIoReady(const esp_lcd_panel_io_handle_t panel_io,\n"
+                     "                           esp_lcd_panel_io_event_data_t* const edata, void* user_ctx) {\n",
+                  "// Music / video mode: the emote engine keeps running but its flushes are swallowed, and the private LVGL\n"
+                  "// display owns the panel. Every transfer completion is routed to whoever started it.\n"
+                  "static std::atomic<bool> s_music_mode{false};\n"
+                  "static std::atomic<lv_display_t*> s_lv_pending{nullptr};\n\n"
+                  "static bool OnFlushIoReady(const esp_lcd_panel_io_handle_t panel_io,\n"
+                  "                           esp_lcd_panel_io_event_data_t* const edata, void* user_ctx) {\n"
+                  "    lv_display_t* lvd = s_lv_pending.exchange(nullptr);\n"
+                  "    if (lvd != nullptr) {\n"
+                  "        lv_display_flush_ready(lvd);\n"
+                  "        return true;\n"
+                  "    }\n")
+          s = sub(s, "    if (panel == nullptr) {\n        emote_notify_flush_finished(handle);\n        return;\n    }\n",
+                  "    if (panel == nullptr || s_music_mode.load()) {\n        emote_notify_flush_finished(handle);\n        return;\n    }\n")
+          s = sub(s, "    emote_handle_ = InitializeEmote(panel, width, height);\n",
+                  "    emote_handle_ = InitializeEmote(panel, width, height);\n    panel_ = panel;\n    panel_w_ = width;\n    panel_h_ = height;\n")
+          s = sub(s, "void EmoteDisplay::RefreshAll() {", r"""// ---------------------------------------------------------------------------
+          // Music / radio / video screen: private LVGL display, created on first use
+          // ---------------------------------------------------------------------------
+          static lv_display_t* s_lv_disp = nullptr;
+          static SemaphoreHandle_t s_lv_mtx = nullptr;
+          static std::atomic<bool> s_lv_run{false};
+          static esp_lcd_panel_handle_t s_lv_panel = nullptr;
+
+          static uint32_t LvTick() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
+
+          static void LvFlush(lv_display_t* disp, const lv_area_t* area, uint8_t* px) {
+              lv_draw_sw_rgb565_swap(px, lv_area_get_width(area) * lv_area_get_height(area));
+              s_lv_pending.store(disp);
+              esp_err_t err = esp_lcd_panel_draw_bitmap(s_lv_panel, area->x1, area->y1, area->x2 + 1, area->y2 + 1, px);
+              if (err != ESP_OK) {
+                  s_lv_pending.store(nullptr);
+                  lv_display_flush_ready(disp);
+              }
+          }
+
+          static void LvTask(void*) {
+              for (;;) {
+                  if (!s_lv_run.load()) {
+                      vTaskDelay(pdMS_TO_TICKS(100));
+                      continue;
+                  }
+                  xSemaphoreTakeRecursive(s_lv_mtx, portMAX_DELAY);
+                  uint32_t wait_ms = lv_timer_handler();
+                  xSemaphoreGiveRecursive(s_lv_mtx);
+                  if (wait_ms < 10) wait_ms = 10;
+                  if (wait_ms > 30) wait_ms = 30;
+                  vTaskDelay(pdMS_TO_TICKS(wait_ms));
+              }
+          }
+
+          static bool EnsureMusicLvgl(esp_lcd_panel_handle_t panel, int w, int h) {
+              if (s_lv_disp != nullptr) {
+                  return true;
+              }
+              if (panel == nullptr) {
+                  return false;
+              }
+              if (!lv_is_initialized()) {
+                  lv_init();
+              }
+              lv_tick_set_cb(LvTick);
+              const size_t px = static_cast<size_t>(w) * 20;
+              void* b1 = heap_caps_malloc(px * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+              void* b2 = heap_caps_malloc(px * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+              if (b1 == nullptr || b2 == nullptr) {
+                  ESP_LOGE(TAG, "music screen: no DMA memory");
+                  heap_caps_free(b1);
+                  heap_caps_free(b2);
+                  return false;
+              }
+              s_lv_mtx = xSemaphoreCreateRecursiveMutex();
+              s_lv_panel = panel;
+              lv_display_t* d = lv_display_create(w, h);
+              lv_display_set_color_format(d, LV_COLOR_FORMAT_RGB565);
+              lv_display_set_buffers(d, b1, b2, px * 2, LV_DISPLAY_RENDER_MODE_PARTIAL);
+              lv_display_set_flush_cb(d, LvFlush);
+              lv_display_set_default(d);
+              lv_obj_t* scr = lv_display_get_screen_active(d);
+              lv_obj_set_style_bg_color(scr, lv_color_hex(0x000000), 0);
+              lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
+              s_lv_disp = d;
+              xTaskCreatePinnedToCore(LvTask, "music_ui", 10 * 1024, nullptr, 2, nullptr, 1);
+              return true;
+          }
+
+          void EmoteDisplay::ShowMusicScreen(const char* title, const char* artist, int duration_sec, const char* source,
+                                             bool video) {
+              if (emote_handle_ == nullptr || !EnsureMusicLvgl(panel_, panel_w_, panel_h_)) {
+                  return;
+              }
+              if (!s_music_mode.load()) {
+                  s_music_mode.store(true);
+                  vTaskDelay(pdMS_TO_TICKS(120));  // let an emote transfer that is already on the bus complete
+              }
+              xSemaphoreTakeRecursive(s_lv_mtx, portMAX_DELAY);
+              music_ui::Show(panel_w_, panel_h_, title, artist, duration_sec, source, video);
+              lv_obj_invalidate(lv_screen_active());
+              xSemaphoreGiveRecursive(s_lv_mtx);
+              s_lv_run.store(true);
+          }
+
+          void EmoteDisplay::HideMusicScreen() {
+              if (!s_music_mode.load()) {
+                  music_ui::Hide();  // only clears the shared flags
+                  return;
+              }
+              s_lv_run.store(false);
+              xSemaphoreTakeRecursive(s_lv_mtx, portMAX_DELAY);  // waits for a render pass in progress
+              music_ui::Hide();
+              xSemaphoreGiveRecursive(s_lv_mtx);
+              for (int i = 0; i < 50 && s_lv_pending.load() != nullptr; ++i) {
+                  vTaskDelay(pdMS_TO_TICKS(10));
+              }
+              s_music_mode.store(false);
+              if (emote_handle_ != nullptr) {
+                  emote_notify_all_refresh(emote_handle_);
+              }
+          }
+
+          void EmoteDisplay::RefreshAll() {""")
+          ec.write_text(s, encoding="utf-8")
+
+
           print("patched OK")
           PYEOF
 
@@ -1401,9 +1600,9 @@ jobs:
         working-directory: src
         run: |
           . $IDF_PATH/export.sh
-          python scripts/build.py espressif/esp-vocat
+          python scripts/build.py espressif/esp-vocat --wake-word wn9_hilili_tts
 
       - uses: actions/upload-artifact@v4
         with:
-          name: echoear-music-screen-firmware
+          name: echoear-v11-firmware
           path: src/build/merged-binary.bin
