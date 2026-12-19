@@ -1,4 +1,4 @@
-name: Build EchoEar Music Screen (official v2.6.0) - v11 (Hi Lily, emote chatbot, 16:9 video)
+name: Build EchoEar Music Screen (official v2.6.0) - v13 (Hi Lily, emote chatbot, 16:9 video)
 
 on:
   workflow_dispatch:
@@ -101,8 +101,9 @@ jobs:
 
           constexpr int kCoverW = 360;
           constexpr int kCoverH = 360;
-          constexpr int kVideoW = 256;   // 16:9, sent to the server as ?w=&h=
-          constexpr int kVideoH = 144;
+          constexpr int kVideoW = 288;   // 16:9, sent to the server as ?w=&h=
+          constexpr int kVideoH = 160;
+          constexpr size_t kJpgSlot = 24576;   // every JPEG frame occupies one fixed slot: [u32 length][jpeg][padding]
           constexpr size_t kCoverBytes = static_cast<size_t>(kCoverW) * kCoverH * 2;  // RGB565
           constexpr size_t kVideoBytes = static_cast<size_t>(kVideoW) * kVideoH * 2;  // RGB565
 
@@ -338,7 +339,8 @@ jobs:
           s = m.read_text(encoding="utf-8")
           s = sub(s, "#include <esp_pthread.h>\n",
                   "#include <esp_pthread.h>\n#include <cJSON.h>\n#include <freertos/FreeRTOS.h>\n"
-                  "#include <freertos/task.h>\n#include <memory>\n#include \"audio/music_media.h\"\n")
+                  "#include <freertos/task.h>\n#include <memory>\n#include \"audio/music_media.h\"\n"
+                  "#include \"display/lvgl_display/jpg/jpeg_to_image.h\"\n#include <esp_heap_caps.h>\n#include <cstring>\n")
 
           helpers = r'''
           namespace {
@@ -413,6 +415,11 @@ jobs:
                   vTaskDelete(nullptr);
                   return;
               }
+              uint8_t* slot = static_cast<uint8_t*>(heap_caps_malloc(music_media::kJpgSlot, MALLOC_CAP_8BIT));
+              if (slot == nullptr) {
+                  vTaskDelete(nullptr);
+                  return;
+              }
               std::string base = *url;
               size_t cut = base.find("&ss=");
               if (cut == std::string::npos) {
@@ -432,23 +439,44 @@ jobs:
                       auto status = http->GetStatusCode();
                       if (status && *status == 200) {
                           while (music_media::VideoRun().load() && music_media::VideoGen().load() == gen) {
-                              uint8_t* dst = music_media::VideoBuf(w);
                               size_t got = 0;
-                              while (got < music_media::kVideoBytes && music_media::VideoRun().load() &&
+                              while (got < music_media::kJpgSlot && music_media::VideoRun().load() &&
                                      music_media::VideoGen().load() == gen) {
-                                  auto r = http->Read(reinterpret_cast<char*>(dst) + got, music_media::kVideoBytes - got);
+                                  auto r = http->Read(reinterpret_cast<char*>(slot) + got, music_media::kJpgSlot - got);
                                   if (!r || *r <= 0) {
                                       break;
                                   }
                                   got += static_cast<size_t>(*r);
                               }
-                              if (got < music_media::kVideoBytes) {
+                              if (got < music_media::kJpgSlot) {
                                   break;
                               }
                               got_any = true;
-                              music_media::VideoPub().store(w);
-                              music_media::VideoSeq().fetch_add(1);
-                              w = (w + 1) % 3;
+                              uint32_t len = 0;
+                              memcpy(&len, slot, sizeof(len));
+                              if (len < 64 || len > music_media::kJpgSlot - 4) {
+                                  continue;
+                              }
+                              uint8_t* img = nullptr;
+                              size_t ilen = 0, iw = 0, ih = 0, istride = 0;
+                              if (jpeg_to_image(slot + 4, len, &img, &ilen, &iw, &ih, &istride) == ESP_OK && img != nullptr) {
+                                  if (iw == static_cast<size_t>(music_media::kVideoW) &&
+                                      ih == static_cast<size_t>(music_media::kVideoH)) {
+                                      uint8_t* dst = music_media::VideoBuf(w);
+                                      const size_t row = iw * 2;
+                                      if (istride == 0 || istride == row) {
+                                          memcpy(dst, img, music_media::kVideoBytes);
+                                      } else {
+                                          for (size_t y = 0; y < ih; ++y) {
+                                              memcpy(dst + y * row, img + y * istride, row);
+                                          }
+                                      }
+                                      music_media::VideoPub().store(w);
+                                      music_media::VideoSeq().fetch_add(1);
+                                      w = (w + 1) % 3;
+                                  }
+                                  heap_caps_free(img);
+                              }
                           }
                       } else {
                           ESP_LOGE(TAG, "[video] server status=%d", status ? *status : -1);
@@ -466,6 +494,7 @@ jobs:
                   int pos = music_media::Sess().base_sec + static_cast<int>(music_media::PlayPosMs().load() / 1000);
                   cur = base + (base.find('?') == std::string::npos ? "?ss=" : "&ss=") + std::to_string(pos);
               }
+              heap_caps_free(slot);
               vTaskDelete(nullptr);
           }
 
@@ -580,7 +609,7 @@ jobs:
               // the video task is started by Application::StartMusicNow() right after the music screen is shown
               app.StartMusicUrl(url, title, artist, duration, source, video,
                                 video ? MusicServerBase() + "/video/" + MusicUrlEncode(id) + ".rgb?w=" + std::to_string(music_media::kVideoW) +
-                                          "&h=" + std::to_string(music_media::kVideoH) + "&fps=4"
+                                          "&h=" + std::to_string(music_media::kVideoH) + "&fps=5&fmt=jpg"
                                 : std::string());
               vTaskDelete(nullptr);
           }
@@ -909,7 +938,7 @@ jobs:
           // false = classic spectrum analyser (each column = one frequency band)
           constexpr bool kScrollMode = false;
           constexpr uint32_t kScrollStepMs = 60;  // time for the picture to move one column
-          constexpr int kVidTop = 56;  // 16:9 video: y 56..200 keeps the corners of a 256 px wide frame inside the round panel
+          constexpr int kVidTop = 76;  // 16:9 video: y 56..200 keeps the corners of a 256 px wide frame inside the round panel
           constexpr uint32_t kTitleScrollSpeed = 10;   // px/s, song title marquee (default LVGL = 40)
           constexpr uint32_t kArtistScrollSpeed = 14;  // px/s, singer marquee
 
@@ -1302,8 +1331,8 @@ jobs:
 
                   // video mode: badge + title in a row at the top of the round panel
                   u.toprow = MakeBox(u.screen);
-                  lv_obj_set_size(u.toprow, width_ * 70 / 100, LV_SIZE_CONTENT);
-                  lv_obj_align(u.toprow, LV_ALIGN_TOP_MID, 0, 14);
+                  lv_obj_set_size(u.toprow, 210, LV_SIZE_CONTENT);
+                  lv_obj_align(u.toprow, LV_ALIGN_TOP_MID, 0, 42);
                   lv_obj_set_style_pad_column(u.toprow, 8, 0);
                   lv_obj_set_flex_flow(u.toprow, LV_FLEX_FLOW_ROW);
                   lv_obj_set_flex_align(u.toprow, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -1311,7 +1340,7 @@ jobs:
 
                   u.loading = MakeSmallLabel(u.screen, &music_font_time, 0x9E9E9E);
                   lv_label_set_text(u.loading, "Đang tải video...");
-                  lv_obj_align(u.loading, LV_ALIGN_TOP_MID, 0, kVidTop + 62);
+                  lv_obj_align(u.loading, LV_ALIGN_TOP_MID, 0, kVidTop + music_media::kVideoH / 2 - 10);
                   lv_obj_add_flag(u.loading, LV_OBJ_FLAG_HIDDEN);
               }
 
@@ -1344,9 +1373,9 @@ jobs:
                   lv_obj_set_parent(u.source_pill, u.toprow);
                   lv_obj_move_to_index(u.source_pill, 0);
                   lv_obj_set_parent(u.title, u.toprow);
-                  lv_obj_set_width(u.title, width_ * 70 / 100 - 84);
+                  lv_obj_set_width(u.title, 210 - 84);
                   lv_obj_remove_flag(u.toprow, LV_OBJ_FLAG_HIDDEN);
-                  lv_obj_align(u.box, LV_ALIGN_TOP_MID, 0, kVidTop + music_media::kVideoH + 10);
+                  lv_obj_align(u.box, LV_ALIGN_TOP_MID, 0, kVidTop + music_media::kVideoH + 6);
                   lv_obj_remove_flag(u.loading, LV_OBJ_FLAG_HIDDEN);
                   lv_obj_add_flag(u.shade, LV_OBJ_FLAG_HIDDEN);
                   lv_obj_add_flag(u.spectrum, LV_OBJ_FLAG_HIDDEN);
@@ -1561,6 +1590,7 @@ jobs:
               }
               if (!s_music_mode.load()) {
                   s_music_mode.store(true);
+                  emote_set_anim_visible(emote_handle_, false);
                   vTaskDelay(pdMS_TO_TICKS(120));  // let an emote transfer that is already on the bus complete
               }
               xSemaphoreTakeRecursive(s_lv_mtx, portMAX_DELAY);
@@ -1584,6 +1614,7 @@ jobs:
               }
               s_music_mode.store(false);
               if (emote_handle_ != nullptr) {
+                  emote_set_anim_visible(emote_handle_, true);
                   emote_notify_all_refresh(emote_handle_);
               }
           }
@@ -1604,5 +1635,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: echoear-v11-firmware
+          name: echoear-v13-firmware
           path: src/build/merged-binary.bin
