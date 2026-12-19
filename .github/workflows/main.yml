@@ -1,4 +1,4 @@
-name: Build EchoEar Music Screen (official v2.6.0) - v14 (Hi Lily, emote chatbot, 16:9 video)
+name: Build EchoEar Music Screen (official v2.6.0) - v15 (Hi Lily, emote chatbot, 16:9 video)
 
 on:
   workflow_dispatch:
@@ -104,7 +104,9 @@ jobs:
           constexpr int kCoverH = 360;
           constexpr int kVideoW = 304;   // 16:9, sent to the server as ?w=&h=
           constexpr int kVideoH = 176;
-          constexpr size_t kJpgSlot = 24576;   // every JPEG frame occupies one fixed slot: [u32 length][jpeg][padding]
+          constexpr int kSrcW = 160;    // the server sends a small picture ...
+          constexpr int kSrcH = 96;     // ... which the firmware enlarges (nearest neighbour) to kVideoW x kVideoH
+          constexpr size_t kJpgSlot = 8192;   // every JPEG frame occupies one fixed slot: [u32 length][jpeg][padding]
           constexpr size_t kCoverBytes = static_cast<size_t>(kCoverW) * kCoverH * 2;  // RGB565
           constexpr size_t kVideoBytes = static_cast<size_t>(kVideoW) * kVideoH * 2;  // RGB565
 
@@ -424,6 +426,10 @@ jobs:
                   vTaskDelete(nullptr);
                   return;
               }
+              static uint16_t xmap[music_media::kVideoW];
+              for (int x = 0; x < music_media::kVideoW; ++x) {
+                  xmap[x] = static_cast<uint16_t>(x * music_media::kSrcW / music_media::kVideoW);
+              }
               std::string base = *url;
               size_t cut = base.find("&ss=");
               if (cut == std::string::npos) {
@@ -464,15 +470,17 @@ jobs:
                               uint8_t* img = nullptr;
                               size_t ilen = 0, iw = 0, ih = 0, istride = 0;
                               if (jpeg_to_image(slot + 4, len, &img, &ilen, &iw, &ih, &istride) == ESP_OK && img != nullptr) {
-                                  if (iw == static_cast<size_t>(music_media::kVideoW) &&
-                                      ih == static_cast<size_t>(music_media::kVideoH)) {
-                                      uint8_t* dst = music_media::VideoBuf(w);
-                                      const size_t row = iw * 2;
-                                      if (istride == 0 || istride == row) {
-                                          memcpy(dst, img, music_media::kVideoBytes);
-                                      } else {
-                                          for (size_t y = 0; y < ih; ++y) {
-                                              memcpy(dst + y * row, img + y * istride, row);
+                                  if (iw == static_cast<size_t>(music_media::kSrcW) &&
+                                      ih == static_cast<size_t>(music_media::kSrcH)) {
+                                      // enlarge kSrcW x kSrcH -> kVideoW x kVideoH (nearest neighbour, cheap)
+                                      const uint16_t* src16 = reinterpret_cast<const uint16_t*>(img);
+                                      const size_t sstride = (istride == 0 ? iw * 2 : istride) / 2;
+                                      uint16_t* dst16 = reinterpret_cast<uint16_t*>(music_media::VideoBuf(w));
+                                      for (int y = 0; y < music_media::kVideoH; ++y) {
+                                          const uint16_t* srow = src16 + static_cast<size_t>(y * music_media::kSrcH / music_media::kVideoH) * sstride;
+                                          uint16_t* drow = dst16 + static_cast<size_t>(y) * music_media::kVideoW;
+                                          for (int x = 0; x < music_media::kVideoW; ++x) {
+                                              drow[x] = srow[xmap[x]];
                                           }
                                       }
                                       music_media::VideoPub().store(w);
@@ -612,15 +620,15 @@ jobs:
               }
               // the video task is started by Application::StartMusicNow() right after the music screen is shown
               app.StartMusicUrl(url, title, artist, duration, source, video,
-                                video ? MusicServerBase() + "/video/" + MusicUrlEncode(id) + ".rgb?w=" + std::to_string(music_media::kVideoW) +
-                                          "&h=" + std::to_string(music_media::kVideoH) + "&fps=4&fmt=jpg"
+                                video ? MusicServerBase() + "/video/" + MusicUrlEncode(id) + ".rgb?w=" + std::to_string(music_media::kSrcW) +
+                                          "&h=" + std::to_string(music_media::kSrcH) + "&fps=5&fmt=jpg"
                                 : std::string());
               vTaskDelete(nullptr);
           }
 
           void LaunchMusicVideo(const std::string& url) {
               auto* varg = new std::string(url);
-              if (xTaskCreate(MusicVideoTask, "music_video", 8192, varg, 3, nullptr) != pdPASS) {
+              if (xTaskCreate(MusicVideoTask, "music_video", 8192, varg, 1, nullptr) != pdPASS) {
                   delete varg;
               }
           }
@@ -1283,7 +1291,7 @@ jobs:
                   // text block (flex column) pinned to the bottom: title / artist / progress / source + time
                   lv_obj_t* box = MakeBox(u.screen);
                   u.box = box;
-                  lv_obj_set_width(box, width_ * 76 / 100);
+                  lv_obj_set_width(box, width_ * 70 / 100);
                   lv_obj_set_height(box, LV_SIZE_CONTENT);
                   lv_obj_align(box, LV_ALIGN_BOTTOM_MID, 0, -34);
                   lv_obj_set_style_pad_row(box, 3, 0);
@@ -1379,7 +1387,7 @@ jobs:
                   lv_obj_set_parent(u.title, u.toprow);
                   lv_obj_set_width(u.title, 210 - 84);
                   lv_obj_remove_flag(u.toprow, LV_OBJ_FLAG_HIDDEN);
-                  lv_obj_align(u.box, LV_ALIGN_TOP_MID, 0, kVidTop + music_media::kVideoH + 6);
+                  lv_obj_align(u.box, LV_ALIGN_TOP_MID, 0, kVidTop + music_media::kVideoH + 14);
                   lv_obj_remove_flag(u.loading, LV_OBJ_FLAG_HIDDEN);
                   lv_obj_add_flag(u.shade, LV_OBJ_FLAG_HIDDEN);
                   lv_obj_add_flag(u.spectrum, LV_OBJ_FLAG_HIDDEN);
@@ -1661,6 +1669,12 @@ jobs:
           }""")
           ap.write_text(s, encoding="utf-8")
 
+          # ---- the audio stream must survive short stalls while the video shares the Wi-Fi (was 5 s) ----
+          npc = main / "notify" / "notify_player.cc"
+          s = npc.read_text(encoding="utf-8")
+          s = sub(s, "constexpr int kHttpTimeoutMs = 5000;", "constexpr int kHttpTimeoutMs = 20000;")
+          npc.write_text(s, encoding="utf-8")
+
           print("patched OK")
           PYEOF
 
@@ -1673,5 +1687,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: echoear-v14-firmware
+          name: echoear-v15-firmware
           path: src/build/merged-binary.bin
