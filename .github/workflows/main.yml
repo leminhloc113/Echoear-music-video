@@ -1,4 +1,4 @@
-name: Build EchoEar Music Screen (official v2.6.0) - v16 (Hi Lily, emote chatbot, 16:9 video chunked)
+name: Build EchoEar Music Screen (official v2.6.0) - v17 (Hi Lily, emote chatbot, 16:9 video chunked + diag)
 
 on:
   workflow_dispatch:
@@ -426,6 +426,25 @@ jobs:
               }
           };
 
+          // Diagnostics: tiny GET to the music server (/vlog) so the problem can be read from ~/music.log
+          void VidLog(const std::string& base, const std::string& msg) {
+              const size_t cut = base.find("/vchunk");
+              if (cut == std::string::npos) {
+                  return;
+              }
+              auto http = Board::GetInstance().GetNetwork()->CreateHttp(3);
+              http->SetTimeout(2000);
+              if (http->Open("GET", base.substr(0, cut) + "/vlog?m=" + msg)) {
+                  http->GetStatusCode();
+              }
+              http->Close();
+          }
+
+          inline std::string VidMem() {
+              return "int=" + std::to_string(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)) + ",big=" +
+                     std::to_string(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+          }
+
           inline bool VidAlive(const std::shared_ptr<VidShared>& sh) {
               return music_media::VideoRun().load() && music_media::VideoGen().load() == sh->gen;
           }
@@ -443,6 +462,9 @@ jobs:
               delete static_cast<std::shared_ptr<VidShared>*>(arg);
               int next = 0;
               int fails = 0;
+              int last_status = 0;
+              int req_n = 0;
+              TickType_t last_log = 0;
               while (VidAlive(sh)) {
                   const int cur = VidCurFrame();
                   const int start = next < cur ? cur : next;
@@ -456,6 +478,7 @@ jobs:
                   http->SetTimeout(8000);
                   if (http->Open("GET", url)) {
                       auto status = http->GetStatusCode();
+                      last_status = status ? *status : -1;
                       if (status && *status == 200) {
                           while (frames < kVidChunk && VidAlive(sh)) {
                               const int idx = (start + frames) % kVidRing;
@@ -482,6 +505,12 @@ jobs:
                       ESP_LOGW(TAG, "[video] chunk request failed");
                   }
                   http->Close();
+                  ++req_n;
+                  if (req_n == 1 || xTaskGetTickCount() - last_log > pdMS_TO_TICKS(10000)) {
+                      last_log = xTaskGetTickCount();
+                      VidLog(sh->base, "f_req=" + std::to_string(req_n) + ",cur=" + std::to_string(cur) + ",start=" + std::to_string(start) +
+                                           ",frames=" + std::to_string(frames) + ",st=" + std::to_string(last_status) + "," + VidMem());
+                  }
                   if (frames > 0) {
                       next = start + frames;
                       fails = 0;
@@ -502,6 +531,9 @@ jobs:
               }
               int last = -1;
               int w = 0;
+              int shown = 0;
+              int bad = 0;
+              TickType_t last_log = 0;
               while (VidAlive(sh)) {
                   const int cur = VidCurFrame();
                   int pick = -1;
@@ -523,7 +555,16 @@ jobs:
                   if (len >= 64 && len <= music_media::kJpgSlot - 4) {
                       uint8_t* img = nullptr;
                       size_t ilen = 0, iw = 0, ih = 0, istride = 0;
-                      if (jpeg_to_image(slot + 4, len, &img, &ilen, &iw, &ih, &istride) == ESP_OK && img != nullptr) {
+                      const int rc = static_cast<int>(jpeg_to_image(slot + 4, len, &img, &ilen, &iw, &ih, &istride));
+                      if (rc != ESP_OK || img == nullptr || iw != static_cast<size_t>(music_media::kSrcW) ||
+                          ih != static_cast<size_t>(music_media::kSrcH)) {
+                          ++bad;
+                          if (bad == 1) {
+                              VidLog(sh->base, "s_decode_fail,rc=" + std::to_string(rc) + ",len=" + std::to_string(len) + ",w=" +
+                                                   std::to_string(iw) + ",h=" + std::to_string(ih) + "," + VidMem());
+                          }
+                      }
+                      if (rc == ESP_OK && img != nullptr) {
                           if (iw == static_cast<size_t>(music_media::kSrcW) && ih == static_cast<size_t>(music_media::kSrcH)) {
                               const uint16_t* src16 = reinterpret_cast<const uint16_t*>(img);
                               const size_t sstride = (istride == 0 ? iw * 2 : istride) / 2;
@@ -538,6 +579,12 @@ jobs:
                               music_media::VideoPub().store(w);
                               music_media::VideoSeq().fetch_add(1);
                               w = (w + 1) % 3;
+                              ++shown;
+                              if (shown == 1 || xTaskGetTickCount() - last_log > pdMS_TO_TICKS(10000)) {
+                                  last_log = xTaskGetTickCount();
+                                  VidLog(sh->base, "s_shown=" + std::to_string(shown) + ",bad=" + std::to_string(bad) + ",cur=" +
+                                                       std::to_string(cur) + "," + VidMem());
+                              }
                           }
                           heap_caps_free(img);
                       }
@@ -549,12 +596,16 @@ jobs:
 
           void MusicVideoTask(void* arg) {
               std::unique_ptr<std::string> url(static_cast<std::string*>(arg));
+              const std::string url_copy = *url;
+              VidLog(url_copy, "t_start," + VidMem());
               // wait until the music screen was shown (it arms VideoRun)
               for (int i = 0; i < 100 && !music_media::VideoRun().load(); ++i) {
                   vTaskDelay(pdMS_TO_TICKS(50));
               }
               if (!music_media::VideoRun().load() || music_media::VideoBuf(0) == nullptr ||
                   music_media::VideoBuf(1) == nullptr || music_media::VideoBuf(2) == nullptr) {
+                  VidLog(url_copy, std::string("t_exit_norun,run=") + (music_media::VideoRun().load() ? "1" : "0") + ",buf=" +
+                                       (music_media::VideoBuf(0) != nullptr ? "1" : "0") + "," + VidMem());
                   vTaskDelete(nullptr);
                   return;
               }
@@ -567,6 +618,7 @@ jobs:
                   sh->ring = static_cast<uint8_t*>(heap_caps_malloc(static_cast<size_t>(kVidRing) * music_media::kJpgSlot, MALLOC_CAP_8BIT));
               }
               if (sh->ring == nullptr) {
+                  VidLog(url_copy, "t_ring_fail," + VidMem());
                   vTaskDelete(nullptr);
                   return;
               }
@@ -576,11 +628,14 @@ jobs:
               auto* a1 = new std::shared_ptr<VidShared>(sh);
               if (xTaskCreate(MusicVideoShow, "music_vshow", 8192, a1, 3, nullptr) != pdPASS) {
                   delete a1;
+                  VidLog(url_copy, "t_show_create_fail," + VidMem());
               }
               auto* a2 = new std::shared_ptr<VidShared>(sh);
               if (xTaskCreate(MusicVideoFetch, "music_vfetch", 8192, a2, 3, nullptr) != pdPASS) {
                   delete a2;
+                  VidLog(url_copy, "t_fetch_create_fail," + VidMem());
               }
+              VidLog(url_copy, "t_tasks_ok," + VidMem());
               vTaskDelete(nullptr);
           }
 
