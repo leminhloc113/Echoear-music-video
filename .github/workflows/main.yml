@@ -1,4 +1,4 @@
-name: Build EchoEar Music Screen (official v2.6.0) - v13 (Hi Lily, emote chatbot, 16:9 video)
+name: Build EchoEar Music Screen (official v2.6.0) - v14 (Hi Lily, emote chatbot, 16:9 video)
 
 on:
   workflow_dispatch:
@@ -91,6 +91,7 @@ jobs:
               int resume_sec = 0;           // position to resume from
               int quiet_ticks = 0;
               int wait_ticks = 0;
+              int auto_retries = 0;         // stream dropped by itself: reconnect from the current position
           };
           inline Session& Sess() { static Session s; return s; }
           inline std::atomic<int>& ResumeOffsetSec() { static std::atomic<int> v{0}; return v; }      // read by the music screen
@@ -101,8 +102,8 @@ jobs:
 
           constexpr int kCoverW = 360;
           constexpr int kCoverH = 360;
-          constexpr int kVideoW = 288;   // 16:9, sent to the server as ?w=&h=
-          constexpr int kVideoH = 160;
+          constexpr int kVideoW = 304;   // 16:9, sent to the server as ?w=&h=
+          constexpr int kVideoH = 176;
           constexpr size_t kJpgSlot = 24576;   // every JPEG frame occupies one fixed slot: [u32 length][jpeg][padding]
           constexpr size_t kCoverBytes = static_cast<size_t>(kCoverW) * kCoverH * 2;  // RGB565
           constexpr size_t kVideoBytes = static_cast<size_t>(kVideoW) * kVideoH * 2;  // RGB565
@@ -183,6 +184,9 @@ jobs:
               }
               music_media::PlayPosMs().store(0);
               music_media::ResumeOffsetSec().store(start_sec);
+              if (start_sec == 0) {
+                  s.auto_retries = 0;
+              }
               StartNotification(std::move(play_url), std::vector<NotifySubtitle>());
               if (GetDeviceState() != kDeviceStateNotifying) {
                   ESP_LOGW(TAG, "[music] could not start playback (state=%d)", static_cast<int>(GetDeviceState()));
@@ -609,7 +613,7 @@ jobs:
               // the video task is started by Application::StartMusicNow() right after the music screen is shown
               app.StartMusicUrl(url, title, artist, duration, source, video,
                                 video ? MusicServerBase() + "/video/" + MusicUrlEncode(id) + ".rgb?w=" + std::to_string(music_media::kVideoW) +
-                                          "&h=" + std::to_string(music_media::kVideoH) + "&fps=5&fmt=jpg"
+                                          "&h=" + std::to_string(music_media::kVideoH) + "&fps=4&fmt=jpg"
                                 : std::string());
               vTaskDelete(nullptr);
           }
@@ -938,7 +942,7 @@ jobs:
           // false = classic spectrum analyser (each column = one frequency band)
           constexpr bool kScrollMode = false;
           constexpr uint32_t kScrollStepMs = 60;  // time for the picture to move one column
-          constexpr int kVidTop = 76;  // 16:9 video: y 56..200 keeps the corners of a 256 px wide frame inside the round panel
+          constexpr int kVidTop = 84;  // 16:9 video: y 56..200 keeps the corners of a 256 px wide frame inside the round panel
           constexpr uint32_t kTitleScrollSpeed = 10;   // px/s, song title marquee (default LVGL = 40)
           constexpr uint32_t kArtistScrollSpeed = 14;  // px/s, singer marquee
 
@@ -1332,7 +1336,7 @@ jobs:
                   // video mode: badge + title in a row at the top of the round panel
                   u.toprow = MakeBox(u.screen);
                   lv_obj_set_size(u.toprow, 210, LV_SIZE_CONTENT);
-                  lv_obj_align(u.toprow, LV_ALIGN_TOP_MID, 0, 42);
+                  lv_obj_align(u.toprow, LV_ALIGN_TOP_MID, 0, 40);
                   lv_obj_set_style_pad_column(u.toprow, 8, 0);
                   lv_obj_set_flex_flow(u.toprow, LV_FLEX_FLOW_ROW);
                   lv_obj_set_flex_align(u.toprow, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -1623,6 +1627,40 @@ jobs:
           ec.write_text(s, encoding="utf-8")
 
 
+          # ---- a stream that drops by itself is resumed from the current position instead of kicking the user out ----
+          ap = main / "application.cc"
+          s = ap.read_text(encoding="utf-8")
+          s = sub(s, """    ESP_LOGI(TAG, "Notification playback %lu %s", static_cast<unsigned long>(playback_id),
+                       success ? "completed" : "failed");
+              StopNotification();
+          }""", """    ESP_LOGI(TAG, "Notification playback %lu %s", static_cast<unsigned long>(playback_id),
+                       success ? "completed" : "failed");
+              auto& ms = music_media::Sess();
+              if (ms.active) {
+                  const int pos = ms.base_sec + static_cast<int>(music_media::PlayPosMs().load() / 1000);
+                  if (pos >= ms.resume_sec + 40) {
+                      ms.auto_retries = 0;  // it played for a while: the previous drops are forgiven
+                  }
+                  const bool unfinished = ms.duration <= 0 || pos < ms.duration - 5;
+                  if (unfinished && ms.auto_retries < 8) {
+                      ms.auto_retries++;
+                      ESP_LOGW(TAG, "[music] stream dropped at %ds (%s), reconnecting (%d)", pos, success ? "ended" : "error",
+                               ms.auto_retries);
+                      StopNotification();  // back to idle, clears the screen
+                      ms.resume_sec = ms.duration > 0 ? pos : 0;
+                      ms.resume_pending = true;
+                      ms.saw_speaking = false;
+                      ms.heard_voice = false;
+                      ms.close_tried = false;
+                      ms.quiet_ticks = 0;
+                      ms.wait_ticks = 0;
+                      return;
+                  }
+              }
+              StopNotification();
+          }""")
+          ap.write_text(s, encoding="utf-8")
+
           print("patched OK")
           PYEOF
 
@@ -1635,5 +1673,5 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: echoear-v13-firmware
+          name: echoear-v14-firmware
           path: src/build/merged-binary.bin
