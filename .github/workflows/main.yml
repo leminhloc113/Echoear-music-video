@@ -1,4 +1,4 @@
-name: Build EchoEar Music Screen (official v2.6.0) - v25 (doi mat len tren, phu de rong hon, video nhu nhac, ca si cam)
+name: Build EchoEar Music Screen (official v2.6.0) - v26 (font Noto, phu de 4 dong chia trang, tat man hinh 30s, video nhu nhac, ca si cam)
 
 on:
   workflow_dispatch:
@@ -26,7 +26,7 @@ jobs:
         working-directory: src
         run: |
           apt-get update -qq
-          apt-get install -y -qq curl ca-certificates fonts-dejavu-core
+          apt-get install -y -qq curl ca-certificates fonts-dejavu-core fonts-noto-core
           curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
           apt-get install -y -qq nodejs
           npm install -g lv_font_conv
@@ -43,6 +43,8 @@ jobs:
           gen title  /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf 22
           gen artist /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf 18
           gen time   /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf 16
+          test -f /usr/share/fonts/truetype/noto/NotoSans-Regular.ttf
+          gen sub    /usr/share/fonts/truetype/noto/NotoSans-Regular.ttf 20
           ls -l "$DIR"/music_font_*.c
 
       - name: Add music player, spectrum, cover and video screen
@@ -103,6 +105,8 @@ jobs:
               return d < 0 ? 0u : static_cast<uint32_t>(d);
           }
           inline std::atomic<bool>& ResumeCancel() { static std::atomic<bool> v{false}; return v; }    // user asked for something else
+          inline std::atomic<bool>& ScreenOff() { static std::atomic<bool> v{false}; return v; }       // backlight switched off (sleep)
+          inline std::atomic<int>& ScreenIdleTicks() { static std::atomic<int> v{0}; return v; }       // seconds of idle, no chat/music
           using VideoLaunchFn = void (*)(const std::string& url);
           inline VideoLaunchFn& VideoLauncher() { static VideoLaunchFn f = nullptr; return f; }
 
@@ -251,6 +255,16 @@ jobs:
           // Touch on the screen / button: leave the music screen, talk, music comes back afterwards.
           void Application::TouchChat() {
               Schedule([this]() {
+                  if (music_media::ScreenOff().exchange(false)) {
+                      music_media::ScreenIdleTicks().store(0);
+                      auto* bl = Board::GetInstance().GetBacklight();
+                      if (bl != nullptr) {
+                          bl->RestoreBrightness();
+                      }
+                      ESP_LOGI(TAG, "[screen] touch: wake up only");
+                      return;
+                  }
+                  music_media::ScreenIdleTicks().store(0);
                   ESP_LOGI(TAG, "[music-touch] touch: state=%d music=%d", static_cast<int>(GetDeviceState()),
                            static_cast<int>(music_media::Sess().active));
                   InterruptMusicForChat();
@@ -260,12 +274,29 @@ jobs:
 
           // Called once per second from the main loop.
           void Application::MusicResumeTick() {
-              constexpr int kAfterAnswerSec = 4;   // silence after the assistant finished answering
+              constexpr int kAfterAnswerSec = 5;   // silence after the assistant finished answering
               constexpr int kNoSpeechSec = 5;      // user touched but said nothing
               constexpr int kAfterVoiceSec = 30;   // user spoke, waiting for the assistant to answer
               constexpr int kIdleSec = 2;          // conversation ended / connection closed
               constexpr int kGiveUpSec = 300;
 
+              {
+                  constexpr int kSleepAfterSec = 30;
+                  auto* bl = Board::GetInstance().GetBacklight();
+                  auto& sess = music_media::Sess();
+                  if (GetDeviceState() == kDeviceStateIdle && !sess.active && !sess.resume_pending) {
+                      if (music_media::ScreenIdleTicks().fetch_add(1) + 1 == kSleepAfterSec && bl != nullptr) {
+                          ESP_LOGI(TAG, "[screen] idle %ds, backlight off", kSleepAfterSec);
+                          bl->SetBrightness(0);
+                          music_media::ScreenOff().store(true);
+                      }
+                  } else {
+                      music_media::ScreenIdleTicks().store(0);
+                      if (music_media::ScreenOff().exchange(false) && bl != nullptr) {
+                          bl->RestoreBrightness();
+                      }
+                  }
+              }
               auto& s = music_media::Sess();
               if (music_media::ResumeCancel().exchange(false)) {
                   s.resume_pending = false;  // user asked for another song / stop
@@ -1105,8 +1136,8 @@ jobs:
           constexpr bool kScrollMode = false;
           constexpr uint32_t kScrollStepMs = 60;  // time for the picture to move one column
           constexpr int kVidTop = 84;  // 16:9 video: y 56..200 keeps the corners of a 256 px wide frame inside the round panel
-          constexpr uint32_t kTitleScrollSpeed = 10;   // px/s, song title marquee (default LVGL = 40)
-          constexpr uint32_t kArtistScrollSpeed = 14;  // px/s, singer marquee
+          constexpr uint32_t kTitleScrollSpeed = 5;    // px/s, song title marquee (default LVGL = 40)
+          constexpr uint32_t kArtistScrollSpeed = 6;   // px/s, singer marquee
 
           struct MusicUi {
               lv_obj_t* screen = nullptr;
@@ -1630,6 +1661,7 @@ jobs:
                   'list(APPEND SOURCES "display/lvgl_display/music_font_title.c"\n'
                   '                    "display/lvgl_display/music_font_artist.c"\n'
                   '                    "display/lvgl_display/music_font_time.c"\n'
+                  '                    "display/lvgl_display/music_font_sub.c"\n'
                   '                    "display/music_ui.cc")\n'
                   "idf_component_register(SRCS ${SOURCES}\n")
           cm.write_text(s, encoding="utf-8")
@@ -1639,7 +1671,7 @@ jobs:
           vc = main / "boards" / "espressif" / "esp-vocat" / "esp_vocat.cc"
           s = vc.read_text(encoding="utf-8")
           s = sub(s, "            AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8311_ADDR, AUDIO_CODEC_ES7210_ADDR,\n            AUDIO_INPUT_REFERENCE);",
-                  "            AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8311_ADDR, AUDIO_CODEC_ES7210_ADDR,\n            AUDIO_INPUT_REFERENCE, 36.0f);")
+                  "            AUDIO_CODEC_PA_PIN, AUDIO_CODEC_ES8311_ADDR, AUDIO_CODEC_ES7210_ADDR,\n            AUDIO_INPUT_REFERENCE, 37.5f);")
           vc.write_text(s, encoding="utf-8")
 
           # ---- emote display (original cat-eye chatbot): the music / video screen is drawn by a private LVGL instance ----
@@ -1830,67 +1862,199 @@ jobs:
           npc.write_text(s, encoding="utf-8")
 
 
-          # ---- v23: chat subtitles in their own wrapped label under the cat eyes ----
+          # ---- wake word: lower detection threshold (95 -> 90) so it is caught over loud music ----
+          ww = main / "audio" / "wake_words" / "esp_wake_word.cc"
+          t = ww.read_text(encoding="utf-8")
+          t = sub(t, "wakenet_iface_->create(model_name, DET_MODE_95)", "wakenet_iface_->create(model_name, DET_MODE_90)")
+          ww.write_text(t, encoding="utf-8")
+
+          # ---- chat subtitles: own label (Noto Sans 20), 4 wrapped lines under the eyes, paged when the text is longer ----
           s = ec.read_text(encoding="utf-8")
-          s = sub(s, "void EmoteDisplay::SetChatMessage(const char* const role, const char* const content) {\n",
-                  "static bool s_eye_shifted = false;\nstatic gfx_coord_t s_eye_base_x = 0;\nstatic gfx_coord_t s_eye_base_y = 0;\n"
-                  "static constexpr gfx_coord_t kEyeShiftUp = 40;\n\n"
-                  "void EmoteDisplay::SetChatMessage(const char* const role, const char* const content) {\n")
+          s = sub(s, "#include <cstring>\n", "#include <cstring>\n#include <mutex>\n#include <string>\n#include <vector>\n")
+          s = sub(s, "void EmoteDisplay::SetChatMessage(const char* const role, const char* const content) {\n", r"""extern "C" {
+          extern const lv_font_t music_font_sub;   // Noto Sans 20 px, generated by the workflow
+          }
+
+          namespace {
+          constexpr int kSubW = 250;               // wrap width (px)
+          constexpr int kSubH = 118;               // 4 lines of Noto Sans 20
+          constexpr int kSubTop = 210;
+          constexpr size_t kSubLines = 4;
+          constexpr int kMsPerChar = 75;           // time one page stays up when the sentence needs several pages
+          constexpr gfx_coord_t kEyeShiftUp = 45;
+
+          bool s_eye_shifted = false;
+          gfx_coord_t s_eye_base_x = 0;
+          gfx_coord_t s_eye_base_y = 0;
+          std::mutex s_sub_mutex;
+          std::vector<std::string> s_pages;
+          size_t s_page_idx = 0;
+          emote_handle_t s_sub_handle = nullptr;
+          gfx_obj_t* s_sub_obj = nullptr;
+          esp_timer_handle_t s_sub_timer = nullptr;
+
+          uint32_t Utf8Next(const char*& p) {
+              const uint8_t c = static_cast<uint8_t>(*p);
+              if (c < 0x80) { p += 1; return c; }
+              if ((c >> 5) == 0x6 && p[1] != 0) { const uint32_t r = ((c & 0x1Fu) << 6) | (p[1] & 0x3Fu); p += 2; return r; }
+              if ((c >> 4) == 0xE && p[1] != 0 && p[2] != 0) {
+                  const uint32_t r = ((c & 0x0Fu) << 12) | ((p[1] & 0x3Fu) << 6) | (p[2] & 0x3Fu); p += 3; return r;
+              }
+              if ((c >> 3) == 0x1E && p[1] != 0 && p[2] != 0 && p[3] != 0) {
+                  const uint32_t r = ((c & 0x07u) << 18) | ((p[1] & 0x3Fu) << 12) | ((p[2] & 0x3Fu) << 6) | (p[3] & 0x3Fu);
+                  p += 4; return r;
+              }
+              p += 1;
+              return '?';
+          }
+
+          // Same greedy word wrap as the label itself, then group the lines 4 by 4 into pages.
+          std::vector<std::string> PaginateSubtitle(const char* text) {
+              std::string t(text);
+              for (auto& ch : t) {
+                  if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+              }
+              const int max_w = kSubW - 8;
+              std::vector<std::pair<size_t, size_t>> lines;
+              size_t pos = 0;
+              while (pos < t.size()) {
+                  while (pos < t.size() && t[pos] == ' ') pos++;
+                  if (pos >= t.size()) break;
+                  size_t i = pos, wrap_end = pos, last_space = std::string::npos;
+                  int w = 0;
+                  while (i < t.size()) {
+                      const char* p = t.c_str() + i;
+                      const uint32_t cp = Utf8Next(p);
+                      const size_t n = static_cast<size_t>(p - (t.c_str() + i));
+                      const int cw = lv_font_get_glyph_width(&music_font_sub, cp, 0);
+                      if (w + cw > max_w) {
+                          if (last_space != std::string::npos && last_space > pos) wrap_end = last_space;
+                          break;
+                      }
+                      if (cp == ' ') last_space = i;
+                      w += cw;
+                      i += n;
+                      wrap_end = i;
+                  }
+                  if (wrap_end == pos) {
+                      const char* p = t.c_str() + pos;
+                      Utf8Next(p);
+                      wrap_end = static_cast<size_t>(p - t.c_str());
+                  }
+                  lines.emplace_back(pos, wrap_end);
+                  pos = wrap_end;
+              }
+              std::vector<std::string> pages;
+              for (size_t k = 0; k < lines.size(); k += kSubLines) {
+                  const size_t last = std::min(k + kSubLines, lines.size()) - 1;
+                  pages.push_back(t.substr(lines[k].first, lines[last].second - lines[k].first));
+              }
+              if (pages.empty()) pages.emplace_back("");
+              return pages;
+          }
+
+          uint64_t PageDurationUs(const std::string& page) {
+              int chars = 0;
+              for (const char* p = page.c_str(); *p;) { Utf8Next(p); chars++; }
+              int ms = chars * kMsPerChar;
+              if (ms < 1800) ms = 1800;
+              return static_cast<uint64_t>(ms) * 1000u;
+          }
+
+          // caller holds s_sub_mutex
+          void SubShowPageLocked(size_t idx) {
+              if (s_sub_handle == nullptr || s_sub_obj == nullptr || idx >= s_pages.size()) return;
+              s_page_idx = idx;
+              emote_lock(s_sub_handle);
+              gfx_label_set_text(s_sub_obj, s_pages[idx].c_str());
+              gfx_obj_set_visible(s_sub_obj, true);
+              emote_unlock(s_sub_handle);
+              if (s_sub_timer != nullptr && idx + 1 < s_pages.size()) {
+                  esp_timer_stop(s_sub_timer);
+                  esp_timer_start_once(s_sub_timer, PageDurationUs(s_pages[idx]));
+              }
+          }
+
+          void SubTimerCb(void*) {
+              std::lock_guard<std::mutex> g(s_sub_mutex);
+              if (s_page_idx + 1 < s_pages.size()) {
+                  SubShowPageLocked(s_page_idx + 1);
+              }
+          }
+
+          void ShowSubtitle(emote_handle_t h, const char* content) {
+              std::lock_guard<std::mutex> g(s_sub_mutex);
+              gfx_obj_t* sub_obj = emote_get_obj_by_name(h, "subtitle");
+              if (sub_obj == nullptr) {
+                  sub_obj = emote_create_obj_by_type(h, EMOTE_OBJ_TYPE_LABEL, "subtitle");
+                  if (sub_obj != nullptr) {
+                      emote_lock(h);
+                      gfx_label_set_font(sub_obj, (void*)&music_font_sub);
+                      gfx_label_set_long_mode(sub_obj, GFX_LABEL_LONG_WRAP);
+                      gfx_label_set_text_align(sub_obj, GFX_TEXT_ALIGN_CENTER);
+                      gfx_label_set_line_spacing(sub_obj, 0);
+                      gfx_obj_set_size(sub_obj, kSubW, kSubH);
+                      gfx_obj_align(sub_obj, GFX_ALIGN_TOP_MID, 0, kSubTop);
+                      emote_unlock(h);
+                  }
+                  ESP_LOGI(TAG, "subtitle label created: %p", (void*)sub_obj);
+              }
+              if (sub_obj == nullptr) return;
+              if (s_sub_timer == nullptr) {
+                  esp_timer_create_args_t args = {};
+                  args.callback = SubTimerCb;
+                  args.name = "sub_page";
+                  esp_timer_create(&args, &s_sub_timer);
+              }
+              if (s_sub_timer != nullptr) esp_timer_stop(s_sub_timer);
+              s_sub_handle = h;
+              s_sub_obj = sub_obj;
+              s_pages = PaginateSubtitle(content);
+              gfx_obj_t* top_obj = emote_get_obj_by_name(h, EMT_DEF_ELEM_TOAST_LABEL);
+              gfx_obj_t* eye_obj = emote_get_obj_by_name(h, EMT_DEF_ELEM_EYE_ANIM);
+              emote_lock(h);
+              if (top_obj != nullptr) gfx_obj_set_visible(top_obj, false);
+              if (eye_obj != nullptr && !s_eye_shifted) {
+                  gfx_coord_t ex = 0, ey = 0;
+                  gfx_obj_get_pos(eye_obj, &ex, &ey);
+                  s_eye_base_x = ex;
+                  s_eye_base_y = ey;
+                  s_eye_shifted = true;
+                  gfx_obj_set_pos(eye_obj, ex, ey - kEyeShiftUp);
+              }
+              emote_unlock(h);
+              SubShowPageLocked(0);
+          }
+
+          void HideSubtitle(emote_handle_t h) {
+              std::lock_guard<std::mutex> g(s_sub_mutex);
+              if (s_sub_timer != nullptr) esp_timer_stop(s_sub_timer);
+              s_pages.clear();
+              gfx_obj_t* sub_obj = emote_get_obj_by_name(h, "subtitle");
+              if (sub_obj == nullptr) return;
+              gfx_obj_t* eye_obj = emote_get_obj_by_name(h, EMT_DEF_ELEM_EYE_ANIM);
+              emote_lock(h);
+              gfx_label_set_text(sub_obj, "");
+              gfx_obj_set_visible(sub_obj, false);
+              if (eye_obj != nullptr && s_eye_shifted) {
+                  gfx_obj_set_pos(eye_obj, s_eye_base_x, s_eye_base_y);
+                  s_eye_shifted = false;
+              }
+              emote_unlock(h);
+          }
+          }  // namespace
+
+          void EmoteDisplay::SetChatMessage(const char* const role, const char* const content) {
+          """)
           s = sub(s, "        } else {\n            emote_set_event_msg(emote_handle_, EMOTE_MGR_EVT_SPEAK, content);\n        }\n",
                   "        } else {\n"
                   "            emote_set_event_msg(emote_handle_, EMOTE_MGR_EVT_SPEAK, content);\n"
-                  "            // subtitle: own label, wrapped, centred under the eyes; the scrolling top line is hidden\n"
-                  "            gfx_obj_t* sub_obj = emote_get_obj_by_name(emote_handle_, \"subtitle\");\n"
-                  "            if (sub_obj == nullptr) {\n"
-                  "                sub_obj = emote_create_obj_by_type(emote_handle_, EMOTE_OBJ_TYPE_LABEL, \"subtitle\");\n"
-                  "                if (sub_obj != nullptr) {\n"
-                  "                    emote_lock(emote_handle_);\n"
-                  "                    gfx_label_set_long_mode(sub_obj, GFX_LABEL_LONG_WRAP);\n"
-                  "                    gfx_label_set_text_align(sub_obj, GFX_TEXT_ALIGN_CENTER);\n"
-                  "                    gfx_label_set_line_spacing(sub_obj, 2);\n"
-                  "                    gfx_obj_set_size(sub_obj, 224, 96);\n"
-                  "                    gfx_obj_align(sub_obj, GFX_ALIGN_TOP_MID, 0, 226);\n"
-                  "                    emote_unlock(emote_handle_);\n"
-                  "                }\n"
-                  "                ESP_LOGI(TAG, \"subtitle label created: %p\", (void*)sub_obj);\n"
-                  "            }\n"
-                  "            if (sub_obj != nullptr) {\n"
-                  "                gfx_obj_t* top_obj = emote_get_obj_by_name(emote_handle_, EMT_DEF_ELEM_TOAST_LABEL);\n"
-                  "                emote_lock(emote_handle_);\n"
-                  "                if (top_obj != nullptr) {\n"
-                  "                    gfx_obj_set_visible(top_obj, false);\n"
-                  "                }\n"
-                  "                gfx_label_set_text(sub_obj, content);\n"
-                  "                gfx_obj_set_visible(sub_obj, true);\n"
-                  "                gfx_obj_t* eye_obj = emote_get_obj_by_name(emote_handle_, EMT_DEF_ELEM_EYE_ANIM);\n"
-                  "                if (eye_obj != nullptr) {\n"
-                  "                    gfx_coord_t ex = 0, ey = 0;\n"
-                  "                    gfx_obj_get_pos(eye_obj, &ex, &ey);\n"
-                  "                    if (!s_eye_shifted) {\n"
-                  "                        s_eye_base_x = ex;\n"
-                  "                        s_eye_base_y = ey;\n"
-                  "                        s_eye_shifted = true;\n"
-                  "                        gfx_obj_set_pos(eye_obj, s_eye_base_x, s_eye_base_y - kEyeShiftUp);\n"
-                  "                    }\n"
-                  "                }\n"
-                  "                emote_unlock(emote_handle_);\n"
-                  "            }\n"
+                  "            ShowSubtitle(emote_handle_, content);\n"
                   "        }\n")
           s = sub(s, '    ESP_LOGI(TAG, "SetStatus: %s", status);\n    if (emote_handle_ && status && strlen(status) > 0) {\n',
                   '    ESP_LOGI(TAG, "SetStatus: %s", status);\n    if (emote_handle_ && status && strlen(status) > 0) {\n'
                   '        if (std::strcmp(status, Lang::Strings::SPEAKING) != 0) {\n'
-                  '            gfx_obj_t* sub_obj = emote_get_obj_by_name(emote_handle_, "subtitle");\n'
-                  '            if (sub_obj != nullptr) {\n'
-                  '                emote_lock(emote_handle_);\n'
-                  '                gfx_label_set_text(sub_obj, "");\n'
-                  '                gfx_obj_set_visible(sub_obj, false);\n'
-                  '                gfx_obj_t* eye_obj = emote_get_obj_by_name(emote_handle_, EMT_DEF_ELEM_EYE_ANIM);\n'
-                  '                if (eye_obj != nullptr && s_eye_shifted) {\n'
-                  '                    gfx_obj_set_pos(eye_obj, s_eye_base_x, s_eye_base_y);\n'
-                  '                    s_eye_shifted = false;\n'
-                  '                }\n'
-                  '                emote_unlock(emote_handle_);\n'
-                  '            }\n'
+                  '            HideSubtitle(emote_handle_);\n'
                   '        }\n')
           ec.write_text(s, encoding="utf-8")
 
