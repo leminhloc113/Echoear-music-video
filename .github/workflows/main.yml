@@ -1,4 +1,4 @@
-name: Build EchoEar Music Screen (official v2.6.0) - v17 (Hi Lily, emote chatbot, 16:9 video chunked + diag)
+name: Build EchoEar Music Screen (official v2.6.0) - v18 (Hi Lily, emote chatbot, 16:9 video, low RAM)
 
 on:
   workflow_dispatch:
@@ -410,9 +410,9 @@ jobs:
           // Video = short HTTP requests for a few JPEG frames ("chunks"), played in step with the audio clock.
           // A dropped / slow request only delays the next chunk; it never touches the audio or the chat state.
           constexpr int kVidFps = 5;
-          constexpr int kVidRing = 40;      // frames kept in PSRAM (8 KB each)
-          constexpr int kVidAhead = 15;     // fetch up to 3 s ahead of the audio position
-          constexpr int kVidChunk = 10;     // frames per request
+          constexpr int kVidRing = 64;      // frames kept in PSRAM (8 KB each)
+          constexpr int kVidAhead = 25;     // fetch when less than 5 s are buffered
+          constexpr int kVidChunk = 30;     // frames per request (6 s): few connections = little heap churn
 
           struct VidShared {
               std::string base;
@@ -484,15 +484,32 @@ jobs:
                               const int idx = (start + frames) % kVidRing;
                               uint8_t* dst = sh->ring + static_cast<size_t>(idx) * music_media::kJpgSlot;
                               sh->have[idx].store(-1);
+                              // frame = [u32 length][jpeg bytes] (no padding)
                               size_t got = 0;
-                              while (got < music_media::kJpgSlot) {
-                                  auto r = http->Read(reinterpret_cast<char*>(dst) + got, music_media::kJpgSlot - got);
+                              while (got < 4) {
+                                  auto r = http->Read(reinterpret_cast<char*>(dst) + got, 4 - got);
                                   if (!r || *r <= 0) {
                                       break;
                                   }
                                   got += static_cast<size_t>(*r);
                               }
-                              if (got < music_media::kJpgSlot) {
+                              if (got < 4) {
+                                  break;
+                              }
+                              uint32_t flen = 0;
+                              memcpy(&flen, dst, sizeof(flen));
+                              if (flen < 64 || flen > music_media::kJpgSlot - 4) {
+                                  break;
+                              }
+                              got = 0;
+                              while (got < flen) {
+                                  auto r = http->Read(reinterpret_cast<char*>(dst) + 4 + got, flen - got);
+                                  if (!r || *r <= 0) {
+                                      break;
+                                  }
+                                  got += static_cast<size_t>(*r);
+                              }
+                              if (got < flen) {
                                   break;
                               }
                               sh->have[idx].store(start + frames);
@@ -631,7 +648,7 @@ jobs:
                   VidLog(url_copy, "t_show_create_fail," + VidMem());
               }
               auto* a2 = new std::shared_ptr<VidShared>(sh);
-              if (xTaskCreate(MusicVideoFetch, "music_vfetch", 8192, a2, 3, nullptr) != pdPASS) {
+              if (xTaskCreate(MusicVideoFetch, "music_vfetch", 6144, a2, 3, nullptr) != pdPASS) {
                   delete a2;
                   VidLog(url_copy, "t_fetch_create_fail," + VidMem());
               }
@@ -1700,7 +1717,7 @@ jobs:
                   lv_init();
               }
               lv_tick_set_cb(LvTick);
-              const size_t px = static_cast<size_t>(w) * 20;
+              const size_t px = static_cast<size_t>(w) * 10;   // small: internal RAM is very tight while video runs
               void* b1 = heap_caps_malloc(px * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
               void* b2 = heap_caps_malloc(px * 2, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
               if (b1 == nullptr || b2 == nullptr) {
