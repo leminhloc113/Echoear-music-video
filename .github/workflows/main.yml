@@ -1,4 +1,4 @@
-name: Build EchoEar v32
+name: Build EchoEar v34
 
 on:
   workflow_dispatch:
@@ -2591,6 +2591,148 @@ jobs:
                           }
 
                           if (touch_event == Cst816s::TOUCH_RELEASE) {""")])
+
+          # ---- v33/v34: ONE marquee line: song title (orange) + (singer) (green), always scrolling ----
+          t = (main / "display" / "music_ui.cc").read_text(encoding="utf-8")
+          t = sub(t, "#include <cstring>\n", "#include <cstring>\n#include <string>\n")
+          t = sub(t, "lv_obj_t* MakeLabel(lv_obj_t* parent, const lv_font_t* font, uint32_t color, uint32_t speed) {",
+          r"""constexpr int32_t kMarqueeGap = 44;        // px between two repeats
+          constexpr int32_t kMarqueeSpeed = 14;      // px/s
+          lv_obj_t* g_mq_row = nullptr;
+
+          // One line: TITLE (orange) (singer) (green); repeated and moved to the left forever, even when it is short.
+          void BuildMarquee(lv_obj_t* cont, const char* title, const char* artist, int32_t avail_w) {
+              if (g_mq_row != nullptr) {
+                  lv_anim_delete(g_mq_row, nullptr);
+                  lv_obj_delete(g_mq_row);
+                  g_mq_row = nullptr;
+              }
+              std::string t1 = title != nullptr ? title : "";
+              std::string t2;
+              if (artist != nullptr && artist[0] != '\0') {
+                  t2 = std::string(" (") + artist + ")";
+              }
+              lv_point_t s1, s2;
+              lv_text_get_size(&s1, t1.c_str(), &music_font_title, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+              lv_text_get_size(&s2, t2.c_str(), &music_font_artist, 0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+              int32_t unit = s1.x + s2.x + kMarqueeGap;
+              int n = unit > 0 ? static_cast<int>(avail_w / unit) + 2 : 2;
+              if (n < 2) n = 2;
+              if (n > 8) n = 8;
+
+              lv_obj_t* row = lv_obj_create(cont);
+              lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+              lv_obj_set_style_border_width(row, 0, 0);
+              lv_obj_set_style_pad_all(row, 0, 0);
+              lv_obj_set_style_pad_column(row, 0, 0);
+              lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+              lv_obj_remove_flag(row, LV_OBJ_FLAG_CLICKABLE);
+              lv_obj_set_size(row, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+              lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+              lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+              lv_obj_set_pos(row, 0, 0);
+              lv_obj_t* second_title = nullptr;
+              for (int i = 0; i < n; ++i) {
+                  lv_obj_t* a = lv_label_create(row);
+                  lv_label_set_text(a, t1.c_str());
+                  lv_obj_set_style_text_font(a, &music_font_title, 0);
+                  lv_obj_set_style_text_color(a, lv_color_hex(0xFF9800), 0);
+                  if (i == 1) second_title = a;
+                  lv_obj_t* b = lv_label_create(row);
+                  lv_label_set_text(b, t2.c_str());
+                  lv_obj_set_style_text_font(b, &music_font_artist, 0);
+                  lv_obj_set_style_text_color(b, lv_color_hex(0x66FF66), 0);
+                  lv_obj_set_style_pad_right(b, kMarqueeGap, 0);
+              }
+              lv_obj_update_layout(row);
+              int32_t shift = second_title != nullptr ? lv_obj_get_x(second_title) : unit;
+              if (shift < 20) shift = unit;
+              g_mq_row = row;
+
+              lv_anim_t an;
+              lv_anim_init(&an);
+              lv_anim_set_var(&an, row);
+              lv_anim_set_exec_cb(&an, [](void* o, int32_t v) { lv_obj_set_x(static_cast<lv_obj_t*>(o), v); });
+              lv_anim_set_values(&an, 0, -shift);
+              lv_anim_set_duration(&an, static_cast<uint32_t>(shift) * 1000u / kMarqueeSpeed);
+              lv_anim_set_repeat_count(&an, LV_ANIM_REPEAT_INFINITE);
+              lv_anim_start(&an);
+          }
+
+          lv_obj_t* MakeLabel(lv_obj_t* parent, const lv_font_t* font, uint32_t color, uint32_t speed) {""")
+          t = sub(t, "        u.title = MakeLabel(box, &music_font_title, 0xFFD54F, kTitleScrollSpeed);    // yellow\n",
+                     "        u.title = MakeBox(box);   // clip window of the one-line marquee (title + singer)\n"
+                     "        lv_obj_set_size(u.title, LV_PCT(100), 28);\n")
+          t = sub(t, "        u.artist = MakeLabel(box, &music_font_artist, 0xFF9800, kArtistScrollSpeed); // orange\n",
+                     "        u.artist = MakeLabel(box, &music_font_artist, 0xFF9800, kArtistScrollSpeed); // unused now: kept hidden\n"
+                     "        lv_obj_add_flag(u.artist, LV_OBJ_FLAG_HIDDEN);\n")
+          t = sub(t, '    lv_label_set_text(u.title, title != nullptr ? title : "");\n    lv_label_set_text(u.artist, artist != nullptr ? artist : "");\n',
+                     '    BuildMarquee(u.title, title, artist, width_ - 40);\n')
+          (main / "display" / "music_ui.cc").write_text(t, encoding="utf-8")
+
+          # ---- v34: fast track change ----
+          # (1) a stuck old HTTP worker no longer blocks the next song: Start() only needs the previous playback to be cancelled
+          npc = main / "notify" / "notify_player.cc"
+          t = npc.read_text(encoding="utf-8")
+          t = sub(t, "        if (active_ || worker_running_) {\n            return false;\n        }",
+                     "        if (active_) {\n            return false;   // an older worker may still be waking up: it is cancelled and is ignored\n        }")
+          t = sub(t, "    return active_ || worker_running_;", "    return active_;")
+          t = sub(t, "        worker_running_ = false;\n        task_handle_ = nullptr;\n        if (!cancelled_ && active_ && playback_id == playback_id_) {",
+                     "        if (playback_id == playback_id_) {\n            worker_running_ = false;\n            task_handle_ = nullptr;\n        }\n        if (!cancelled_ && active_ && playback_id == playback_id_) {")
+          t = sub(t, "constexpr int kHttpTimeoutMs = 20000;", "constexpr int kHttpTimeoutMs = 8000;")
+          npc.write_text(t, encoding="utf-8")
+
+          # (2) music task: newest request wins, cover fetched (3 tries) into a temp buffer and copied when the old song is gone
+          m = main / "mcp_server.cc"
+          t = m.read_text(encoding="utf-8")
+          t = sub(t, "    std::unique_ptr<MusicReq> req(static_cast<MusicReq*>(arg));\n    auto& app = Application::GetInstance();\n",
+                     "    std::unique_ptr<MusicReq> req(static_cast<MusicReq*>(arg));\n    auto& app = Application::GetInstance();\n"
+                     "    static std::atomic<uint32_t> s_seq{0};\n    const uint32_t my_seq = ++s_seq;\n")
+          t = sub(t, """    music_media::CoverReady().store(false);
+              if (has_cover && !id.empty() && music_media::CoverBuf() != nullptr) {
+                  if (MusicFetchBinary(MusicServerBase() + "/cover/" + MusicUrlEncode(id) + ".rgb",
+                                       music_media::CoverBuf(), music_media::kCoverBytes)) {
+                      music_media::CoverReady().store(true);
+                  }
+              }
+          """, """    uint8_t* cover_tmp = nullptr;
+              if (has_cover && !id.empty() && music_media::CoverBuf() != nullptr) {
+                  cover_tmp = static_cast<uint8_t*>(heap_caps_malloc(music_media::kCoverBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                  if (cover_tmp != nullptr) {
+                      bool got = false;
+                      for (int tr = 0; tr < 3 && !got && s_seq.load() == my_seq; ++tr) {
+                          got = MusicFetchBinary(MusicServerBase() + "/cover/" + MusicUrlEncode(id) + ".rgb", cover_tmp,
+                                                 music_media::kCoverBytes);
+                          if (!got) {
+                              vTaskDelay(pdMS_TO_TICKS(300));
+                          }
+                      }
+                      if (!got) {
+                          heap_caps_free(cover_tmp);
+                          cover_tmp = nullptr;
+                      }
+                  }
+              }
+          """)
+          t = sub(t, "    for (int i = 0; i < 300; ++i) {\n        auto state = app.GetDeviceState();\n",
+                     "    for (int i = 0; i < 300; ++i) {\n        if (s_seq.load() != my_seq) {\n            break;   // a newer request replaced this one\n        }\n        auto state = app.GetDeviceState();\n")
+          t = sub(t, "    // the video task is started by Application::StartMusicNow() right after the music screen is shown\n",
+                     """    if (s_seq.load() != my_seq) {
+                  if (cover_tmp != nullptr) {
+                      heap_caps_free(cover_tmp);
+                  }
+                  vTaskDelete(nullptr);
+                  return;
+              }
+              music_media::CoverReady().store(false);
+              if (cover_tmp != nullptr) {
+                  memcpy(music_media::CoverBuf(), cover_tmp, music_media::kCoverBytes);
+                  heap_caps_free(cover_tmp);
+                  music_media::CoverReady().store(true);
+              }
+              // the video task is started by Application::StartMusicNow() right after the music screen is shown
+          """)
+          m.write_text(t, encoding="utf-8")
 
           print("patched OK")
           PYEOF
