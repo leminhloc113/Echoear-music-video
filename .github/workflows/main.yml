@@ -1,4 +1,4 @@
-name: Build EchoEar v30
+name: Build EchoEar v32
 
 on:
   workflow_dispatch:
@@ -1613,7 +1613,7 @@ jobs:
                   lv_obj_set_width(u.title, LV_PCT(100));
                   lv_obj_add_flag(u.toprow, LV_OBJ_FLAG_HIDDEN);
                   lv_obj_add_flag(u.loading, LV_OBJ_FLAG_HIDDEN);
-                  lv_obj_align(u.box, LV_ALIGN_BOTTOM_MID, 0, -34);
+                  lv_obj_align(u.box, LV_ALIGN_BOTTOM_MID, 0, -66);
                   lv_obj_remove_flag(u.shade, LV_OBJ_FLAG_HIDDEN);
                   music_media::VideoRun().store(false);
                   lv_obj_remove_flag(u.spectrum, LV_OBJ_FLAG_HIDDEN);
@@ -2287,7 +2287,7 @@ jobs:
                   return;
               }
               if (notify_player_.IsBusy()) {
-                  if (++s.restart_tries > 80) {
+                  if (++s.restart_tries > 250) {
                       ESP_LOGW(TAG, "[music] restart: player stays busy, giving up");
                       StopNotification();
                       return;
