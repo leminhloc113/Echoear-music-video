@@ -1,4 +1,4 @@
-name: Build EchoEar Music Screen (official v2.6.0) - v27 (phu de Noto dam 18, quay lai nhac 5s, mic nhac to, video nhu nhac, ca si cam)
+name: Build EchoEar v28
 
 on:
   workflow_dispatch:
@@ -2109,6 +2109,473 @@ jobs:
           t = sub(t, "    afe_config->wakenet_init = wake_detector_ == WakeDetector::kWakeNet;\n",
                   "    afe_config->wakenet_init = wake_detector_ == WakeDetector::kWakeNet;\n    afe_config->wakenet_mode = DET_MODE_90;\n")
           ae.write_text(t, encoding="utf-8")
+
+
+          # =====================================================================================
+          # v28: playback controls (play/pause, x2/x3, next/prev, seek bar) + retuned resume timing
+          # =====================================================================================
+          def edit(path, pairs):
+              p = pathlib.Path(path)
+              t = p.read_text(encoding="utf-8")
+              for old, new in pairs:
+                  t = sub(t, old, new)
+              p.write_text(t, encoding="utf-8")
+
+          # ---- music_media.h: transport state ----
+          edit(main / "audio" / "music_media.h", [(
+          "inline std::atomic<bool>& ResumeCancel()",
+          r"""inline std::atomic<bool>& Paused() { static std::atomic<bool> v{false}; return v; }          // user paused the song
+          inline std::atomic<int>& Speed() { static std::atomic<int> v{1}; return v; }                 // 1, 2 or 3
+          inline std::atomic<int>& FrozenSec() { static std::atomic<int> v{0}; return v; }             // position while paused
+          inline std::atomic<int>& DragSec() { static std::atomic<int> v{-1}; return v; }              // >=0 while the seek bar is dragged
+          inline float& MicGain() { static float g = 37.5f; return g; }
+          inline int PosSec() {   // current position of the song in seconds
+              if (Paused().load()) {
+                  return FrozenSec().load();
+              }
+              return ResumeOffsetSec().load() + static_cast<int>(static_cast<uint64_t>(PlayMs()) * static_cast<uint32_t>(Speed().load()) / 1000u);
+          }
+          struct Geo {   // screen rectangles of the controls, written by the music screen, read by the touch task
+              bool ready = false;
+              int cx1 = 0, cy1 = 0, cx2 = 0, cy2 = 0;   // button row
+              int tx1 = 0, tx2 = 0, ty = 0;             // progress bar
+          };
+          inline Geo& G() { static Geo g; return g; }
+          inline std::atomic<bool>& ResumeCancel()"""),
+          ("    int auto_retries = 0;         // stream dropped by itself: reconnect from the current position\n",
+           "    int auto_retries = 0;         // stream dropped by itself: reconnect from the current position\n"
+           "    std::string query;            // search words of the current song (for next / previous)\n"
+           "    int idx = 0;                  // which search result is playing\n"
+           "    int restart_sec = 0;\n"
+           "    int restart_tries = 0;\n"
+           "    int64_t next_ok_ms = 0;\n"
+           "    bool extended = false;        // the no-speech window was already extended once\n")])
+
+          # ---- application.h ----
+          edit(main / "application.h", [(
+          "    void ResumeMusicNow();\n",
+          """    void ResumeMusicNow();
+
+              // Playback controls on the music screen
+              void MusicTransport(int cmd, int arg);   // 0 play/pause, 1 speed, 2 seek(arg sec), 3 next, 4 previous
+              bool MusicTouch(int x, int y, int phase);  // phase 0 press, 1 move, 2 release; true = consumed
+              void MusicRestartAt(int sec);
+              void MusicRestartPoll();
+              void SetMusicQuery(std::string query, int idx);
+          """)])
+
+          # ---- application.cc ----
+          edit(main / "application.cc", [
+          # position helpers
+          ("    const int pos = s.base_sec + static_cast<int>(music_media::PlayMs() / 1000);\n    s.active = false;\n    music_media::ResumeCancel().store(false);\n",
+           "    const int pos = music_media::PosSec();\n    s.active = false;\n    music_media::ResumeCancel().store(false);\n"
+           "    {\n        auto* codec = Board::GetInstance().GetAudioCodec();\n"
+           "        if (codec != nullptr && music_media::MicGain() != 37.5f) {\n"
+           "            codec->SetInputGain(37.5f);   // full microphone sensitivity right away for the conversation\n"
+           "            music_media::MicGain() = 37.5f;\n        }\n    }\n"),
+          ("        const int pos = ms.base_sec + static_cast<int>(music_media::PlayMs() / 1000);\n",
+           "        const int pos = music_media::PosSec();\n"),
+          # gain
+          ("        static float cur_gain = 37.5f;\n", "        float& cur_gain = music_media::MicGain();\n"),
+          ("(music_media::Sess().active && GetDeviceState() == kDeviceStateNotifying) ? 27.0f : 37.5f;",
+           "(music_media::Sess().active && GetDeviceState() == kDeviceStateNotifying) ? 30.0f : 37.5f;"),
+          # timings
+          ("    constexpr int kAfterAnswerSec = 3;", "    constexpr int kAfterAnswerSec = 5;"),
+          ("    constexpr int kNoSpeechSec = 4;", "    constexpr int kNoSpeechSec = 6;"),
+          ("""            } else if (s.quiet_ticks >= (s.saw_speaking ? kAfterAnswerSec : kNoSpeechSec)) {
+                          // answer finished or nothing was said: back to the music
+                          ResumeMusicNow();
+                      }""",
+          """            } else if (s.quiet_ticks >= (s.saw_speaking ? kAfterAnswerSec : kNoSpeechSec)) {
+                          if (!s.saw_speaking && !s.extended && audio_service_.IsVoiceDetected()) {
+                              s.extended = true;   // somebody is talking right now: give the recogniser a few more seconds
+                              s.quiet_ticks -= 4;
+                          } else {
+                              // answer finished or nothing was said: back to the music
+                              ResumeMusicNow();
+                          }
+                      }"""),
+          ("    s.saw_speaking = false;\n    s.heard_voice = false;\n    s.close_tried = false;\n    s.quiet_ticks = 0;\n    s.wait_ticks = 0;\n    ESP_LOGI(TAG, \"[music-touch] interrupted at",
+           "    s.saw_speaking = false;\n    s.heard_voice = false;\n    s.extended = false;\n    s.close_tried = false;\n    s.quiet_ticks = 0;\n    s.wait_ticks = 0;\n    ESP_LOGI(TAG, \"[music-touch] interrupted at"),
+          # start music: url with speed
+          ("""    std::string play_url = audio_url;
+              std::string vurl = video_url;
+              if (start_sec > 0) {
+                  play_url += (play_url.find('?') == std::string::npos ? "?ss=" : "&ss=") + std::to_string(start_sec);
+          """,
+          """    if (start_sec == 0) {
+                  music_media::Speed().store(1);
+              }
+              music_media::Paused().store(false);
+              music_media::DragSec().store(-1);
+              std::string play_url = MusicUrlWith(audio_url, start_sec, music_media::Speed().load());
+              std::string vurl = video_url;
+              if (start_sec > 0) {
+          """),
+          # helpers + new functions
+          ("void Application::StartMusicUrl(std::string audio_url,",
+          r"""namespace {
+          esp_timer_handle_t g_rs_timer = nullptr;
+          void RestartTimerCb(void*) {
+              Application::GetInstance().Schedule([]() { Application::GetInstance().MusicRestartPoll(); });
+          }
+          void ArmRestartTimer(int ms) {
+              if (g_rs_timer == nullptr) {
+                  esp_timer_create_args_t args = {};
+                  args.callback = RestartTimerCb;
+                  args.name = "music_rs";
+                  if (esp_timer_create(&args, &g_rs_timer) != ESP_OK) {
+                      return;
+                  }
+              }
+              esp_timer_stop(g_rs_timer);
+              esp_timer_start_once(g_rs_timer, static_cast<uint64_t>(ms) * 1000);
+          }
+          std::string MusicUrlWith(const std::string& base, int sec, int speed) {
+              std::string u = base;
+              auto add = [&u](const char* k, int v) {
+                  u += (u.find('?') == std::string::npos) ? "?" : "&";
+                  u += k;
+                  u += "=";
+                  u += std::to_string(v);
+              };
+              if (sec > 0) add("ss", sec);
+              if (speed > 1) add("speed", speed);
+              return u;
+          }
+          }  // namespace
+          void MusicLaunchSearch(const std::string& query, int idx);   // mcp_server.cc
+
+          void Application::StartMusicUrl(std::string audio_url,"""),
+          ("void Application::CloseAudioChannelForMusic() {",
+          r"""void Application::SetMusicQuery(std::string query, int idx) {
+              Schedule([q = std::move(query), idx]() {
+                  auto& s = music_media::Sess();
+                  s.query = q;
+                  s.idx = idx;
+              });
+          }
+
+          // Restart the stream of the current song at `sec` (seek, speed change, un-pause).
+          void Application::MusicRestartAt(int sec) {
+              auto& s = music_media::Sess();
+              if (!s.active || GetDeviceState() != kDeviceStateNotifying || s.duration <= 0) {
+                  return;
+              }
+              if (sec > s.duration - 3) sec = s.duration - 3;
+              if (sec < 0) sec = 0;
+              s.restart_sec = sec;
+              s.restart_tries = 0;
+              notify_player_.Stop();
+              audio_service_.ResetDecoder();
+              if (++notification_playback_id_ == 0) ++notification_playback_id_;
+              music_media::ResumeOffsetSec().store(sec);
+              music_media::StartMs().store(esp_timer_get_time() / 1000);
+              ArmRestartTimer(60);
+          }
+
+          void Application::MusicRestartPoll() {
+              auto& s = music_media::Sess();
+              if (!s.active || GetDeviceState() != kDeviceStateNotifying || music_media::Paused().load()) {
+                  return;
+              }
+              if (notify_player_.IsBusy()) {
+                  if (++s.restart_tries > 80) {
+                      ESP_LOGW(TAG, "[music] restart: player stays busy, giving up");
+                      StopNotification();
+                      return;
+                  }
+                  ArmRestartTimer(100);
+                  return;
+              }
+              audio_service_.ResetDecoder();
+              uint32_t id = ++notification_playback_id_;
+              if (id == 0) id = ++notification_playback_id_;
+              music_media::PlayPosMs().store(0);
+              music_media::StartMs().store(esp_timer_get_time() / 1000);
+              music_media::ResumeOffsetSec().store(s.restart_sec);
+              const std::string url = MusicUrlWith(s.url, s.restart_sec, music_media::Speed().load());
+              ESP_LOGI(TAG, "[music] restart at %ds speed x%d", s.restart_sec, music_media::Speed().load());
+              bool ok = notify_player_.Start(
+                  url, std::vector<NotifySubtitle>(), id, [](uint32_t, const std::string&) {},
+                  [this](uint32_t pid, bool success) {
+                      Schedule([this, pid, success]() { HandleNotificationFinished(pid, success); });
+                  });
+              if (!ok) {
+                  ESP_LOGE(TAG, "[music] restart failed");
+                  StopNotification();
+              }
+          }
+
+          void Application::MusicTransport(int cmd, int arg) {
+              Schedule([this, cmd, arg]() {
+                  auto& s = music_media::Sess();
+                  if (!s.active || GetDeviceState() != kDeviceStateNotifying || s.duration <= 0) {
+                      return;
+                  }
+                  switch (cmd) {
+                      case 0:  // play / pause
+                          if (music_media::Paused().load()) {
+                              music_media::Paused().store(false);
+                              MusicRestartAt(music_media::FrozenSec().load());
+                          } else {
+                              music_media::FrozenSec().store(music_media::PosSec());
+                              music_media::Paused().store(true);
+                              notify_player_.Stop();
+                              audio_service_.ResetDecoder();
+                              if (++notification_playback_id_ == 0) ++notification_playback_id_;
+                          }
+                          break;
+                      case 1: {  // speed x1 -> x2 -> x3 -> x1
+                          const int pos = music_media::PosSec();
+                          const int sp = music_media::Speed().load() % 3 + 1;
+                          music_media::Speed().store(sp);
+                          if (music_media::Paused().load()) {
+                              music_media::FrozenSec().store(pos);
+                          } else {
+                              MusicRestartAt(pos);
+                          }
+                          break;
+                      }
+                      case 2:  // seek
+                          if (music_media::Paused().load()) {
+                              music_media::FrozenSec().store(arg);
+                          } else {
+                              MusicRestartAt(arg);
+                          }
+                          break;
+                      case 3:
+                      case 4: {  // next / previous song
+                          const int64_t now_ms = esp_timer_get_time() / 1000;
+                          if (now_ms < s.next_ok_ms || s.query.empty()) {
+                              break;
+                          }
+                          const int ni = s.idx + (cmd == 3 ? 1 : -1);
+                          music_media::Paused().store(false);
+                          if (ni < 0) {
+                              MusicRestartAt(0);   // already the first result: start the song again
+                              break;
+                          }
+                          s.next_ok_ms = now_ms + 4000;
+                          s.idx = ni;
+                          music_media::Speed().store(1);
+                          MusicLaunchSearch(s.query, ni);
+                          break;
+                      }
+                      default:
+                          break;
+                  }
+              });
+          }
+
+          // Touch on the music screen. Returns true when the touch belongs to a control / the seek bar.
+          bool Application::MusicTouch(int x, int y, int phase) {
+              static int mode = 0;   // 0 nothing, 1 button, 2 seek bar
+              auto& s = music_media::Sess();
+              auto& g = music_media::G();
+              auto sec_at = [&](int px) {
+                  int w = g.tx2 - g.tx1;
+                  if (w < 1) w = 1;
+                  int v = (px - g.tx1) * s.duration / w;
+                  if (v < 0) v = 0;
+                  if (v > s.duration) v = s.duration;
+                  return v;
+              };
+              if (phase == 0) {
+                  mode = 0;
+                  if (!s.active || GetDeviceState() != kDeviceStateNotifying || s.duration <= 0 || !g.ready) {
+                      return false;
+                  }
+                  ESP_LOGI(TAG, "[music-ui] press x=%d y=%d ctrl=(%d,%d,%d,%d) bar=(%d..%d @%d)", x, y, g.cx1, g.cy1, g.cx2,
+                           g.cy2, g.tx1, g.tx2, g.ty);
+                  if (y >= g.cy1 - 6 && y <= g.cy2 + 6 && x >= g.cx1 && x <= g.cx2) {
+                      int slot = (x - g.cx1) * 4 / (g.cx2 - g.cx1 + 1);
+                      if (slot < 0) slot = 0;
+                      if (slot > 3) slot = 3;
+                      static const int kCmd[4] = {4, 0, 3, 1};   // previous, play/pause, next, speed
+                      MusicTransport(kCmd[slot], 0);
+                      mode = 1;
+                      return true;
+                  }
+                  if (y >= g.ty - 18 && y <= g.ty + 18 && x >= g.tx1 - 12 && x <= g.tx2 + 12) {
+                      mode = 2;
+                      music_media::DragSec().store(sec_at(x));
+                      return true;
+                  }
+                  return false;
+              }
+              if (mode == 0) {
+                  return false;
+              }
+              if (mode == 2) {
+                  if (phase == 1) {
+                      music_media::DragSec().store(sec_at(x));
+                  } else {
+                      const int sec = sec_at(x);
+                      music_media::DragSec().store(-1);
+                      MusicTransport(2, sec);
+                  }
+              }
+              if (phase == 2) {
+                  mode = 0;
+              }
+              return true;
+          }
+
+          void Application::CloseAudioChannelForMusic() {""")])
+
+          # ---- mcp_server.cc: search with index, remember the query ----
+          edit(main / "mcp_server.cc", [
+          ("struct MusicReq {\n    std::string song;\n    bool video;\n};", "struct MusicReq {\n    std::string song;\n    bool video;\n    int idx = 0;\n};"),
+          ('        std::string search_url = MusicServerBase() + "/search?q=" + MusicUrlEncode(req->song);\n',
+           '        std::string search_url = MusicServerBase() + "/search?q=" + MusicUrlEncode(req->song);\n'
+           '        if (req->idx > 0) {\n            search_url += "&idx=" + std::to_string(req->idx);\n        }\n'),
+          ("    // the video task is started by Application::StartMusicNow() right after the music screen is shown\n",
+           "    app.SetMusicQuery(req->song, req->idx);\n"
+           "    // the video task is started by Application::StartMusicNow() right after the music screen is shown\n"),
+          ("void LaunchMusicVideo(const std::string& url) {\n    auto* varg = new std::string(url);\n    if (xTaskCreate(MusicVideoTask, \"music_video\", 8192, varg, 1, nullptr) != pdPASS) {\n        delete varg;\n    }\n}\n}  // namespace\n",
+           "void LaunchMusicVideo(const std::string& url) {\n    auto* varg = new std::string(url);\n    if (xTaskCreate(MusicVideoTask, \"music_video\", 8192, varg, 1, nullptr) != pdPASS) {\n        delete varg;\n    }\n}\n}  // namespace\n\n"
+           "// Next / previous song: search the same words again, one result further\n"
+           "void MusicLaunchSearch(const std::string& query, int idx) {\n"
+           "    auto* arg = new MusicReq{query, false, idx};\n"
+           "    if (xTaskCreate(MusicTask, \"music_search\", 8192, arg, 3, nullptr) != pdPASS) {\n        delete arg;\n    }\n}\n"),
+          ])
+
+          # ---- music_ui.cc ----
+          edit(main / "display" / "music_ui.cc", [
+          ("    lv_obj_t* loading = nullptr;\n    lv_timer_t* timer = nullptr;\n",
+           "    lv_obj_t* loading = nullptr;\n    lv_obj_t* ctrl = nullptr;\n    lv_obj_t* speed_lbl = nullptr;\n    int ctrl_sig = -1;\n    lv_timer_t* timer = nullptr;\n"),
+          ("// Full width LED columns. Every column is fitted into the round panel, so the\n",
+          r"""// Button row: previous, play / pause, next (the speed label is a child object)
+          void CtrlDraw(lv_event_t* e) {
+              lv_layer_t* layer = lv_event_get_layer(e);
+              lv_obj_t* obj = lv_event_get_target_obj(e);
+              lv_area_t b;
+              lv_obj_get_coords(obj, &b);
+              const int cy = (b.y1 + b.y2) / 2;
+              const int slot = lv_area_get_width(&b) / 4;
+              auto cx = [&](int i) { return b.x1 + slot * i + slot / 2; };
+              auto tri = [&](int x0, int y0, int x1, int y1, int x2, int y2, uint32_t col) {
+                  lv_draw_triangle_dsc_t t;
+                  lv_draw_triangle_dsc_init(&t);
+                  t.p[0].x = x0; t.p[0].y = y0;
+                  t.p[1].x = x1; t.p[1].y = y1;
+                  t.p[2].x = x2; t.p[2].y = y2;
+                  t.color = lv_color_hex(col);
+                  t.opa = LV_OPA_COVER;
+                  lv_draw_triangle(layer, &t);
+              };
+              auto rect = [&](int x1, int y1, int x2, int y2, uint32_t col, int rad) {
+                  lv_draw_rect_dsc_t r;
+                  lv_draw_rect_dsc_init(&r);
+                  r.bg_opa = LV_OPA_COVER;
+                  r.bg_color = lv_color_hex(col);
+                  r.radius = rad;
+                  lv_area_t a = {x1, y1, x2, y2};
+                  lv_draw_rect(layer, &r, &a);
+              };
+              int x = cx(0);   // previous
+              rect(x - 9, cy - 8, x - 7, cy + 8, 0xFFFFFF, 0);
+              tri(x + 8, cy - 8, x + 8, cy + 8, x - 6, cy, 0xFFFFFF);
+              x = cx(1);       // play / pause
+              rect(x - 15, cy - 15, x + 15, cy + 15, 0x00E5FF, LV_RADIUS_CIRCLE);
+              if (music_media::Paused().load()) {
+                  tri(x - 5, cy - 8, x - 5, cy + 8, x + 8, cy, 0x00262B);
+              } else {
+                  rect(x - 7, cy - 8, x - 3, cy + 8, 0x00262B, 1);
+                  rect(x + 3, cy - 8, x + 7, cy + 8, 0x00262B, 1);
+              }
+              x = cx(2);       // next
+              tri(x - 8, cy - 8, x - 8, cy + 8, x + 6, cy, 0xFFFFFF);
+              rect(x + 7, cy - 8, x + 9, cy + 8, 0xFFFFFF, 0);
+          }
+
+          // Full width LED columns. Every column is fitted into the round panel, so the
+          """),
+          ("""        lv_obj_add_flag(u.loading, LV_OBJ_FLAG_HIDDEN);
+              }
+
+              lv_label_set_text(u.title, title != nullptr ? title : "");""",
+          """        lv_obj_add_flag(u.loading, LV_OBJ_FLAG_HIDDEN);
+
+                  // playback controls (touch is handled by coordinates in Application::MusicTouch)
+                  u.ctrl = MakeBox(u.screen);
+                  lv_obj_set_size(u.ctrl, 200, 30);
+                  lv_obj_set_pos(u.ctrl, width_ / 2 - 100, 226);
+                  lv_obj_add_event_cb(u.ctrl, CtrlDraw, LV_EVENT_DRAW_MAIN, nullptr);
+                  u.speed_lbl = MakeSmallLabel(u.ctrl, &music_font_time, 0xFFFFFF);
+                  lv_label_set_text(u.speed_lbl, "x1");
+                  lv_obj_align(u.speed_lbl, LV_ALIGN_CENTER, 75, 0);
+              }
+
+              lv_lab_PLACEHOLDER"""),
+          ("    u.vid_seq = music_media::VideoSeq().load();\n    lv_obj_set_width(u.fill, 0);\n",
+           "    u.vid_seq = music_media::VideoSeq().load();\n    lv_obj_set_width(u.fill, 0);\n"
+           "    u.ctrl_sig = -1;\n"
+           "    if (u.duration > 0 && !video) {\n        lv_obj_remove_flag(u.ctrl, LV_OBJ_FLAG_HIDDEN);\n    } else {\n        lv_obj_add_flag(u.ctrl, LV_OBJ_FLAG_HIDDEN);\n    }\n"),
+          ("void MusicTick(lv_timer_t*) {\n    MusicUi& u = g_mu;\n",
+          """void MusicTick(lv_timer_t*) {
+              MusicUi& u = g_mu;
+
+              if (u.ctrl != nullptr) {
+                  auto& g = music_media::G();
+                  lv_area_t a;
+                  lv_obj_get_coords(u.ctrl, &a);
+                  g.cx1 = a.x1; g.cx2 = a.x2; g.cy1 = a.y1; g.cy2 = a.y2;
+                  if (u.track != nullptr) {
+                      lv_obj_get_coords(u.track, &a);
+                      g.tx1 = a.x1; g.tx2 = a.x2; g.ty = (a.y1 + a.y2) / 2;
+                  }
+                  g.ready = !lv_obj_has_flag(u.ctrl, LV_OBJ_FLAG_HIDDEN);
+                  const int sp = music_media::Speed().load();
+                  const int sig = (music_media::Paused().load() ? 1 : 0) | (sp << 1);
+                  if (sig != u.ctrl_sig) {
+                      u.ctrl_sig = sig;
+                      lv_label_set_text_fmt(u.speed_lbl, "x%d", sp);
+                      lv_obj_set_style_text_color(u.speed_lbl, lv_color_hex(sp > 1 ? 0xFF9800 : 0xFFFFFF), 0);
+                      lv_obj_invalidate(u.ctrl);
+                  }
+              }
+          """),
+          ("    int el = static_cast<int>(lv_tick_elaps(u.start_tick) / 1000);\n",
+           "    int el = music_media::DragSec().load() >= 0 ? music_media::DragSec().load() : music_media::PosSec();\n"
+           "    if (el < 0) el = 0;\n    if (u.duration > 0 && el > u.duration) el = u.duration;\n"),
+          ("void Hide() {\n    music_spectrum::shared().active.store(false, std::memory_order_relaxed);\n",
+           "void Hide() {\n    music_media::G().ready = false;\n    music_spectrum::shared().active.store(false, std::memory_order_relaxed);\n"),
+          ])
+          t = (main / "display" / "music_ui.cc").read_text(encoding="utf-8")
+          t = sub(t, "    lv_lab_PLACEHOLDER", '    lv_label_set_text(u.title, title != nullptr ? title : "");')
+          (main / "display" / "music_ui.cc").write_text(t, encoding="utf-8")
+
+          # ---- touch task of the board ----
+          edit(main / "boards" / "espressif" / "esp-vocat" / "esp_vocat.cc", [(
+          """                auto touch_event = touchpad->CheckTouchEvent();
+
+                          if (touch_event == Cst816s::TOUCH_RELEASE) {""",
+          """                auto touch_event = touchpad->CheckTouchEvent();
+                          static int s_lx = 0;
+                          static int s_ly = 0;
+                          static bool s_music_touch = false;
+                          {
+                              const auto& tp = touchpad->GetTouchPoint();
+                              if (tp.num > 0) {
+                                  s_lx = tp.x;
+                                  s_ly = tp.y;
+                              }
+                          }
+                          if (touch_event == Cst816s::TOUCH_PRESS) {
+                              s_music_touch = app.MusicTouch(s_lx, s_ly, 0);
+                          } else if (touch_event == Cst816s::TOUCH_HOLD) {
+                              if (s_music_touch) {
+                                  app.MusicTouch(s_lx, s_ly, 1);
+                              }
+                          } else if (touch_event == Cst816s::TOUCH_RELEASE && s_music_touch) {
+                              s_music_touch = false;
+                              app.MusicTouch(s_lx, s_ly, 2);
+                              continue;
+                          }
+
+                          if (touch_event == Cst816s::TOUCH_RELEASE) {""")])
 
           print("patched OK")
           PYEOF
