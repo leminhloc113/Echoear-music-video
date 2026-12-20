@@ -1,4 +1,4 @@
-name: Build EchoEar v28
+name: Build EchoEar v30
 
 on:
   workflow_dispatch:
@@ -40,8 +40,8 @@ jobs:
               --format lvgl --lv-include lvgl.h --lv-font-name "music_font_$name" -o "$DIR/music_font_$name.c"
             test -s "$DIR/music_font_$name.c"
           }
-          gen title  /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf 22
-          gen artist /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf 18
+          gen title  /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf 18
+          gen artist /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf 16
           gen time   /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf 16
           SUBFONT=""
           for w in SemiBold Bold Medium Regular; do
@@ -1453,7 +1453,7 @@ jobs:
                   u.scr_w = width_;
                   u.scr_h = height_;
                   u.sp_top = height_ * 12 / 100;   // columns can grow up to here
-                  u.sp_base = height_ * 66 / 100;  // spectrum baseline (lowered, columns grow upwards)
+                  u.sp_base = height_ * 62 / 100;  // spectrum baseline (lowered, columns grow upwards)
 
                   u.screen = lv_obj_create(lv_layer_top());
                   lv_obj_set_size(u.screen, width_, height_);
@@ -1488,7 +1488,7 @@ jobs:
 
                   // dark shade behind the text block at the bottom (readability)
                   u.shade = MakeBox(u.screen);
-                  lv_obj_set_size(u.shade, width_, height_ * 34 / 100);
+                  lv_obj_set_size(u.shade, width_, height_ * 44 / 100);
                   lv_obj_align(u.shade, LV_ALIGN_BOTTOM_MID, 0, 0);
                   lv_obj_set_style_bg_color(u.shade, lv_color_hex(0x000000), 0);
                   lv_obj_set_style_bg_opa(u.shade, LV_OPA_60, 0);
@@ -1504,7 +1504,7 @@ jobs:
                   u.box = box;
                   lv_obj_set_width(box, width_ * 70 / 100);
                   lv_obj_set_height(box, LV_SIZE_CONTENT);
-                  lv_obj_align(box, LV_ALIGN_BOTTOM_MID, 0, -34);
+                  lv_obj_align(box, LV_ALIGN_BOTTOM_MID, 0, -66);
                   lv_obj_set_style_pad_row(box, 3, 0);
                   lv_obj_set_flex_flow(box, LV_FLEX_FLOW_COLUMN);
                   lv_obj_set_flex_align(box, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
@@ -1512,19 +1512,19 @@ jobs:
                   u.title = MakeLabel(box, &music_font_title, 0xFFD54F, kTitleScrollSpeed);    // yellow
                   u.artist = MakeLabel(box, &music_font_artist, 0xFF9800, kArtistScrollSpeed); // orange
 
-                  u.track_w = width_ * 50 / 100;
+                  u.track_w = width_ * 60 / 100;
                   u.track = lv_obj_create(box);
-                  lv_obj_set_size(u.track, u.track_w, 4);
-                  lv_obj_set_style_radius(u.track, 2, 0);
+                  lv_obj_set_size(u.track, u.track_w, 10);
+                  lv_obj_set_style_radius(u.track, 5, 0);
                   lv_obj_set_style_border_width(u.track, 0, 0);
                   lv_obj_set_style_pad_all(u.track, 0, 0);
                   lv_obj_set_style_bg_color(u.track, lv_color_hex(0x37474F), 0);
                   lv_obj_set_style_bg_opa(u.track, LV_OPA_COVER, 0);
                   lv_obj_remove_flag(u.track, LV_OBJ_FLAG_SCROLLABLE);
                   u.fill = lv_obj_create(u.track);
-                  lv_obj_set_size(u.fill, 0, 4);
+                  lv_obj_set_size(u.fill, 0, 10);
                   lv_obj_set_pos(u.fill, 0, 0);
-                  lv_obj_set_style_radius(u.fill, 2, 0);
+                  lv_obj_set_style_radius(u.fill, 5, 0);
                   lv_obj_set_style_border_width(u.fill, 0, 0);
                   lv_obj_set_style_pad_all(u.fill, 0, 0);
                   lv_obj_set_style_bg_color(u.fill, lv_color_hex(0x00E5FF), 0);
@@ -2149,7 +2149,8 @@ jobs:
            "    int restart_sec = 0;\n"
            "    int restart_tries = 0;\n"
            "    int64_t next_ok_ms = 0;\n"
-           "    bool extended = false;        // the no-speech window was already extended once\n")])
+           "    bool extended = false;        // the no-speech window was already extended once\n"
+           "    bool auto_next = false;       // playlist: start the next result when the song ends\n")])
 
           # ---- application.h ----
           edit(main / "application.h", [(
@@ -2161,7 +2162,7 @@ jobs:
               bool MusicTouch(int x, int y, int phase);  // phase 0 press, 1 move, 2 release; true = consumed
               void MusicRestartAt(int sec);
               void MusicRestartPoll();
-              void SetMusicQuery(std::string query, int idx);
+              void SetMusicQuery(std::string query, int idx, bool auto_next);
           """)])
 
           # ---- application.cc ----
@@ -2175,6 +2176,11 @@ jobs:
            "            music_media::MicGain() = 37.5f;\n        }\n    }\n"),
           ("        const int pos = ms.base_sec + static_cast<int>(music_media::PlayMs() / 1000);\n",
            "        const int pos = music_media::PosSec();\n"),
+          # song ended in a playlist: go on with the next result
+          ("            ms.wait_ticks = 0;\n            return;\n        }\n    }\n    StopNotification();\n}",
+           "            ms.wait_ticks = 0;\n            return;\n        }\n    }\n"
+           "    if (ms.active && ms.auto_next && ms.duration > 0 && !ms.query.empty()) {\n"
+           "        ms.next_ok_ms = 0;\n        MusicTransport(3, 0);\n        return;\n    }\n    StopNotification();\n}"),
           # gain
           ("        static float cur_gain = 37.5f;\n", "        float& cur_gain = music_media::MicGain();\n"),
           ("(music_media::Sess().active && GetDeviceState() == kDeviceStateNotifying) ? 27.0f : 37.5f;",
@@ -2248,11 +2254,12 @@ jobs:
 
           void Application::StartMusicUrl(std::string audio_url,"""),
           ("void Application::CloseAudioChannelForMusic() {",
-          r"""void Application::SetMusicQuery(std::string query, int idx) {
-              Schedule([q = std::move(query), idx]() {
+          r"""void Application::SetMusicQuery(std::string query, int idx, bool auto_next) {
+              Schedule([q = std::move(query), idx, auto_next]() {
                   auto& s = music_media::Sess();
                   s.query = q;
                   s.idx = idx;
+                  s.auto_next = auto_next;
               });
           }
 
@@ -2397,7 +2404,7 @@ jobs:
                       mode = 1;
                       return true;
                   }
-                  if (y >= g.ty - 18 && y <= g.ty + 18 && x >= g.tx1 - 12 && x <= g.tx2 + 12) {
+                  if (y >= g.ty - 22 && y <= g.ty + 22 && x >= g.tx1 - 16 && x <= g.tx2 + 16) {
                       mode = 2;
                       music_media::DragSec().store(sec_at(x));
                       return true;
@@ -2426,12 +2433,20 @@ jobs:
 
           # ---- mcp_server.cc: search with index, remember the query ----
           edit(main / "mcp_server.cc", [
+          ("(saw_speaking || i >= 30)", "(saw_speaking || i >= 10)"),
+          ("    int duration = 0;\n    bool has_video = false;\n    bool has_cover = false;\n\n    {\n",
+           "    int duration = 0;\n    bool has_video = false;\n    bool has_cover = false;\n    int real_idx = req->idx;\n    bool auto_next = false;\n\n    {\n"),
+          ("                    has_video = cJSON_IsTrue(json_video);\n",
+           "                    auto json_idx = cJSON_GetObjectItem(root, \"idx\");\n"
+           "                    if (cJSON_IsNumber(json_idx)) {\n                        real_idx = static_cast<int>(json_idx->valuedouble);\n                    }\n"
+           "                    auto_next = cJSON_IsTrue(cJSON_GetObjectItem(root, \"auto_next\"));\n"
+           "                    has_video = cJSON_IsTrue(json_video);\n"),
           ("struct MusicReq {\n    std::string song;\n    bool video;\n};", "struct MusicReq {\n    std::string song;\n    bool video;\n    int idx = 0;\n};"),
           ('        std::string search_url = MusicServerBase() + "/search?q=" + MusicUrlEncode(req->song);\n',
            '        std::string search_url = MusicServerBase() + "/search?q=" + MusicUrlEncode(req->song);\n'
            '        if (req->idx > 0) {\n            search_url += "&idx=" + std::to_string(req->idx);\n        }\n'),
           ("    // the video task is started by Application::StartMusicNow() right after the music screen is shown\n",
-           "    app.SetMusicQuery(req->song, req->idx);\n"
+           "    app.SetMusicQuery(req->song, real_idx, auto_next);\n"
            "    // the video task is started by Application::StartMusicNow() right after the music screen is shown\n"),
           ("void LaunchMusicVideo(const std::string& url) {\n    auto* varg = new std::string(url);\n    if (xTaskCreate(MusicVideoTask, \"music_video\", 8192, varg, 1, nullptr) != pdPASS) {\n        delete varg;\n    }\n}\n}  // namespace\n",
            "void LaunchMusicVideo(const std::string& url) {\n    auto* varg = new std::string(url);\n    if (xTaskCreate(MusicVideoTask, \"music_video\", 8192, varg, 1, nullptr) != pdPASS) {\n        delete varg;\n    }\n}\n}  // namespace\n\n"
@@ -2500,12 +2515,12 @@ jobs:
 
                   // playback controls (touch is handled by coordinates in Application::MusicTouch)
                   u.ctrl = MakeBox(u.screen);
-                  lv_obj_set_size(u.ctrl, 200, 30);
-                  lv_obj_set_pos(u.ctrl, width_ / 2 - 100, 226);
+                  lv_obj_set_size(u.ctrl, 190, 32);
+                  lv_obj_set_pos(u.ctrl, width_ / 2 - 95, 298);
                   lv_obj_add_event_cb(u.ctrl, CtrlDraw, LV_EVENT_DRAW_MAIN, nullptr);
                   u.speed_lbl = MakeSmallLabel(u.ctrl, &music_font_time, 0xFFFFFF);
                   lv_label_set_text(u.speed_lbl, "x1");
-                  lv_obj_align(u.speed_lbl, LV_ALIGN_CENTER, 75, 0);
+                  lv_obj_align(u.speed_lbl, LV_ALIGN_CENTER, 70, 0);
               }
 
               lv_lab_PLACEHOLDER"""),
