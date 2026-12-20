@@ -1,4 +1,4 @@
-name: Build EchoEar Music Screen (official v2.6.0) - v21 (Hi Lily, emote chatbot, phat video nhu nhac, ten ca si mau cam)
+name: Build EchoEar Music Screen (official v2.6.0) - v22 (Hi Lily, phu de chat nhieu dong, video nhu nhac, ca si cam)
 
 on:
   workflow_dispatch:
@@ -1828,6 +1828,26 @@ jobs:
           s = npc.read_text(encoding="utf-8")
           s = sub(s, "constexpr int kHttpTimeoutMs = 5000;", "constexpr int kHttpTimeoutMs = 20000;")
           npc.write_text(s, encoding="utf-8")
+
+
+          # ---- v22: chat subtitles (multi-line, wrapped, under the cat eyes) ----
+          s = ec.read_text(encoding="utf-8")
+          s = sub(s, "        } else {\n            emote_set_event_msg(emote_handle_, EMOTE_MGR_EVT_SPEAK, content);\n        }\n",
+                  "        } else {\n"
+                  "            emote_set_event_msg(emote_handle_, EMOTE_MGR_EVT_SPEAK, content);\n"
+                  "            // subtitle: wrap the toast label into a block below the eyes instead of a scrolling line\n"
+                  "            gfx_obj_t* sub_obj = emote_get_obj_by_name(emote_handle_, EMT_DEF_ELEM_TOAST_LABEL);\n"
+                  "            if (sub_obj != nullptr) {\n"
+                  "                emote_lock(emote_handle_);\n"
+                  "                gfx_label_set_long_mode(sub_obj, GFX_LABEL_LONG_WRAP);\n"
+                  "                gfx_label_set_text_align(sub_obj, GFX_TEXT_ALIGN_CENTER);\n"
+                  "                gfx_label_set_line_spacing(sub_obj, 2);\n"
+                  "                gfx_obj_set_size(sub_obj, 230, 104);\n"
+                  "                gfx_obj_align(sub_obj, GFX_ALIGN_TOP_MID, 0, 222);\n"
+                  "                emote_unlock(emote_handle_);\n"
+                  "            }\n"
+                  "        }\n")
+          ec.write_text(s, encoding="utf-8")
 
           print("patched OK")
           PYEOF
