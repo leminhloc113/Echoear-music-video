@@ -1674,7 +1674,7 @@ jobs:
           ec = main / "display" / "emote_display.cc"
           s = ec.read_text(encoding="utf-8")
           s = sub(s, '#include "gfx.h"\n',
-                  '#include "gfx.h"\n#include "music_ui.h"\n#include <freertos/semphr.h>\n#include <esp_heap_caps.h>\n')
+                  '#include "gfx.h"\n#include "music_ui.h"\n#include "audio/music_media.h"\n#include <esp_timer.h>\n#include <freertos/semphr.h>\n#include <esp_heap_caps.h>\n')
           # flush ownership: emote engine (default) or the private LVGL music screen
           s = sub(s, "static bool OnFlushIoReady(const esp_lcd_panel_io_handle_t panel_io,\n"
                      "                           esp_lcd_panel_io_event_data_t* const edata, void* user_ctx) {\n",
