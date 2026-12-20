@@ -1,4 +1,4 @@
-name: Build EchoEar v34
+name: Build EchoEar v35
 
 on:
   workflow_dispatch:
@@ -2594,10 +2594,10 @@ jobs:
 
           # ---- v33/v34: ONE marquee line: song title (orange) + (singer) (green), always scrolling ----
           t = (main / "display" / "music_ui.cc").read_text(encoding="utf-8")
-          t = sub(t, "#include <cstring>\n", "#include <cstring>\n#include <string>\n")
+          t = sub(t, "#include <cstring>\n", "#include <cstring>\n#include <string>\n#include <esp_timer.h>\n")
           t = sub(t, "lv_obj_t* MakeLabel(lv_obj_t* parent, const lv_font_t* font, uint32_t color, uint32_t speed) {",
           r"""constexpr int32_t kMarqueeGap = 44;        // px between two repeats
-          constexpr int32_t kMarqueeSpeed = 14;      // px/s
+          constexpr int32_t kMarqueeSpeed = 34;      // px/s
           lv_obj_t* g_mq_row = nullptr;
 
           // One line: TITLE (orange) (singer) (green); repeated and moved to the left forever, even when it is short.
@@ -2636,7 +2636,7 @@ jobs:
                   lv_obj_t* a = lv_label_create(row);
                   lv_label_set_text(a, t1.c_str());
                   lv_obj_set_style_text_font(a, &music_font_title, 0);
-                  lv_obj_set_style_text_color(a, lv_color_hex(0xFF9800), 0);
+                  lv_obj_set_style_text_color(a, lv_color_hex(0xFFEB3B), 0);
                   if (i == 1) second_title = a;
                   lv_obj_t* b = lv_label_create(row);
                   lv_label_set_text(b, t2.c_str());
@@ -2670,7 +2670,7 @@ jobs:
                      '    BuildMarquee(u.title, title, artist, width_ - 40);\n')
           (main / "display" / "music_ui.cc").write_text(t, encoding="utf-8")
 
-          # ---- v34: fast track change ----
+          # ---- v34/v35: fast track change ----
           # (1) a stuck old HTTP worker no longer blocks the next song: Start() only needs the previous playback to be cancelled
           npc = main / "notify" / "notify_player.cc"
           t = npc.read_text(encoding="utf-8")
@@ -2682,7 +2682,7 @@ jobs:
           t = sub(t, "constexpr int kHttpTimeoutMs = 20000;", "constexpr int kHttpTimeoutMs = 8000;")
           npc.write_text(t, encoding="utf-8")
 
-          # (2) music task: newest request wins, cover fetched (3 tries) into a temp buffer and copied when the old song is gone
+          # (2) music task: newest request wins; the song starts first, the cover is loaded right after (3 tries)
           m = main / "mcp_server.cc"
           t = m.read_text(encoding="utf-8")
           t = sub(t, "    std::unique_ptr<MusicReq> req(static_cast<MusicReq*>(arg));\n    auto& app = Application::GetInstance();\n",
@@ -2695,44 +2695,97 @@ jobs:
                       music_media::CoverReady().store(true);
                   }
               }
-          """, """    uint8_t* cover_tmp = nullptr;
+          """, "")
+          t = sub(t, "    for (int i = 0; i < 300; ++i) {\n        auto state = app.GetDeviceState();\n",
+                     "    for (int i = 0; i < 300; ++i) {\n        if (s_seq.load() != my_seq) {\n            break;   // a newer request replaced this one\n        }\n        auto state = app.GetDeviceState();\n")
+          t = sub(t, "        vTaskDelay(pdMS_TO_TICKS(200));\n    }\n    app.SetMusicQuery(req->song, real_idx, auto_next);\n",
+                     """        vTaskDelay(pdMS_TO_TICKS(100));
+              }
+              if (s_seq.load() != my_seq) {
+                  vTaskDelete(nullptr);
+                  return;
+              }
+              music_media::CoverReady().store(false);
+              app.SetMusicQuery(req->song, real_idx, auto_next);
+          """)
+          t = sub(t, "    vTaskDelete(nullptr);\n}\n\nvoid LaunchMusicVideo(const std::string& url) {",
+                     """    // the cover arrives a moment after the song has started (the music screen picks it up by itself)
               if (has_cover && !id.empty() && music_media::CoverBuf() != nullptr) {
-                  cover_tmp = static_cast<uint8_t*>(heap_caps_malloc(music_media::kCoverBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-                  if (cover_tmp != nullptr) {
+                  uint8_t* tmp = static_cast<uint8_t*>(heap_caps_malloc(music_media::kCoverBytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+                  if (tmp != nullptr) {
                       bool got = false;
                       for (int tr = 0; tr < 3 && !got && s_seq.load() == my_seq; ++tr) {
-                          got = MusicFetchBinary(MusicServerBase() + "/cover/" + MusicUrlEncode(id) + ".rgb", cover_tmp,
+                          got = MusicFetchBinary(MusicServerBase() + "/cover/" + MusicUrlEncode(id) + ".rgb", tmp,
                                                  music_media::kCoverBytes);
                           if (!got) {
                               vTaskDelay(pdMS_TO_TICKS(300));
                           }
                       }
-                      if (!got) {
-                          heap_caps_free(cover_tmp);
-                          cover_tmp = nullptr;
+                      if (got && s_seq.load() == my_seq) {
+                          memcpy(music_media::CoverBuf(), tmp, music_media::kCoverBytes);
+                          music_media::CoverReady().store(true);
                       }
+                      heap_caps_free(tmp);
                   }
               }
-          """)
-          t = sub(t, "    for (int i = 0; i < 300; ++i) {\n        auto state = app.GetDeviceState();\n",
-                     "    for (int i = 0; i < 300; ++i) {\n        if (s_seq.load() != my_seq) {\n            break;   // a newer request replaced this one\n        }\n        auto state = app.GetDeviceState();\n")
-          t = sub(t, "    // the video task is started by Application::StartMusicNow() right after the music screen is shown\n",
-                     """    if (s_seq.load() != my_seq) {
-                  if (cover_tmp != nullptr) {
-                      heap_caps_free(cover_tmp);
-                  }
-                  vTaskDelete(nullptr);
-                  return;
-              }
-              music_media::CoverReady().store(false);
-              if (cover_tmp != nullptr) {
-                  memcpy(music_media::CoverBuf(), cover_tmp, music_media::kCoverBytes);
-                  heap_caps_free(cover_tmp);
-                  music_media::CoverReady().store(true);
-              }
-              // the video task is started by Application::StartMusicNow() right after the music screen is shown
-          """)
+              vTaskDelete(nullptr);
+          }
+
+          void LaunchMusicVideo(const std::string& url) {""")
           m.write_text(t, encoding="utf-8")
+
+          # (3) shared flags: button flash + no popup sound when music starts
+          mm = main / "audio" / "music_media.h"
+          t = mm.read_text(encoding="utf-8")
+          t = sub(t, "inline std::atomic<uint32_t>& VideoSeq() { static std::atomic<uint32_t> v{0}; return v; }\n",
+                     "inline std::atomic<uint32_t>& VideoSeq() { static std::atomic<uint32_t> v{0}; return v; }\n"
+                     "inline std::atomic<int>& FlashSlot() { static std::atomic<int> v{-1}; return v; }          // button that was just pressed\n"
+                     "inline std::atomic<int64_t>& FlashUntilMs() { static std::atomic<int64_t> v{0}; return v; }\n"
+                     "inline std::atomic<bool>& SkipPopup() { static std::atomic<bool> v{false}; return v; }\n")
+          mm.write_text(t, encoding="utf-8")
+
+          ap = main / "application.cc"
+          t = ap.read_text(encoding="utf-8")
+          t = sub(t, "    audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);\n\n    bool started = notify_player_.Start(",
+                     "    if (!music_media::SkipPopup().load()) {\n        audio_service_.PlaySound(Lang::Sounds::OGG_POPUP);\n    }\n\n    bool started = notify_player_.Start(")
+          t = sub(t, "    StartNotification(std::move(play_url), std::vector<NotifySubtitle>());\n    if (GetDeviceState() != kDeviceStateNotifying) {\n        ESP_LOGW(TAG, \"[music] could not start",
+                     "    music_media::SkipPopup().store(true);   // no 'ding' in front of the music: faster start\n"
+                     "    StartNotification(std::move(play_url), std::vector<NotifySubtitle>());\n    music_media::SkipPopup().store(false);\n"
+                     "    if (GetDeviceState() != kDeviceStateNotifying) {\n        ESP_LOGW(TAG, \"[music] could not start")
+          t = sub(t, "            static const int kCmd[4] = {4, 0, 3, 1};   // previous, play/pause, next, speed\n",
+                     "            static const int kCmd[4] = {4, 0, 3, 1};   // previous, play/pause, next, speed\n"
+                     "            music_media::FlashSlot().store(slot);\n"
+                     "            music_media::FlashUntilMs().store(esp_timer_get_time() / 1000 + 380);\n")
+          ap.write_text(t, encoding="utf-8")
+
+          # (4) music screen: pressed button turns orange for a moment, cover picked up when it arrives later
+          u = main / "display" / "music_ui.cc"
+          t = u.read_text(encoding="utf-8")
+          t = sub(t, "    int x = cx(0);   // previous\n    rect(x - 9, cy - 8, x - 7, cy + 8, 0xFFFFFF, 0);\n    tri(x + 8, cy - 8, x + 8, cy + 8, x - 6, cy, 0xFFFFFF);\n    x = cx(1);       // play / pause\n    rect(x - 15, cy - 15, x + 15, cy + 15, 0x00E5FF, LV_RADIUS_CIRCLE);",
+                     "    const int fs = music_media::FlashSlot().load();\n"
+                     "    const bool fl = fs >= 0 && esp_timer_get_time() / 1000 < music_media::FlashUntilMs().load();\n"
+                     "    const uint32_t cprev = (fl && fs == 0) ? 0xFFC107 : 0xFFFFFF;\n"
+                     "    const uint32_t cnext = (fl && fs == 2) ? 0xFFC107 : 0xFFFFFF;\n"
+                     "    const uint32_t cplay = (fl && fs == 1) ? 0xFFC107 : 0x00E5FF;\n"
+                     "    int x = cx(0);   // previous\n    rect(x - 9, cy - 8, x - 7, cy + 8, cprev, 0);\n    tri(x + 8, cy - 8, x + 8, cy + 8, x - 6, cy, cprev);\n    x = cx(1);       // play / pause\n    rect(x - 15, cy - 15, x + 15, cy + 15, cplay, LV_RADIUS_CIRCLE);")
+          t = sub(t, "    tri(x - 8, cy - 8, x - 8, cy + 8, x + 6, cy, 0xFFFFFF);\n    rect(x + 7, cy - 8, x + 9, cy + 8, 0xFFFFFF, 0);\n}",
+                     "    tri(x - 8, cy - 8, x - 8, cy + 8, x + 6, cy, cnext);\n    rect(x + 7, cy - 8, x + 9, cy + 8, cnext, 0);\n}")
+          t = sub(t, "        const int sig = (music_media::Paused().load() ? 1 : 0) | (sp << 1);\n",
+                     "        const int fs = music_media::FlashSlot().load();\n"
+                     "        const bool fl = fs >= 0 && esp_timer_get_time() / 1000 < music_media::FlashUntilMs().load();\n"
+                     "        const int sig = (music_media::Paused().load() ? 1 : 0) | (sp << 1) | ((fl ? fs + 1 : 0) << 8);\n")
+          t = sub(t, "    if (u.video) {\n        uint32_t seq = music_media::VideoSeq().load();",
+                     "    // the cover may arrive after the song has started\n"
+                     "    if (!u.video && u.image != nullptr && lv_obj_has_flag(u.image, LV_OBJ_FLAG_HIDDEN) &&\n"
+                     "        music_media::CoverReady().load() && music_media::CoverBuf() != nullptr) {\n"
+                     "        InitDsc(g_cover_dsc, music_media::CoverBuf(), music_media::kCoverW, music_media::kCoverH);\n"
+                     "        lv_obj_invalidate(u.image);\n"
+                     "        lv_image_set_src(u.image, &g_cover_dsc);\n"
+                     "        lv_obj_remove_flag(u.image, LV_OBJ_FLAG_HIDDEN);\n"
+                     "        lv_obj_remove_flag(u.dim, LV_OBJ_FLAG_HIDDEN);\n"
+                     "    }\n\n"
+                     "    if (u.video) {\n        uint32_t seq = music_media::VideoSeq().load();")
+          u.write_text(t, encoding="utf-8")
 
           print("patched OK")
           PYEOF
