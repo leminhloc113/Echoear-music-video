@@ -1,4 +1,4 @@
-name: Build EchoEar Music Screen (official v2.6.0) - v26 (font Noto, phu de 4 dong chia trang, tat man hinh 30s, video nhu nhac, ca si cam)
+name: Build EchoEar Music Screen (official v2.6.0) - v27 (phu de Noto dam 18, quay lai nhac 5s, mic nhac to, video nhu nhac, ca si cam)
 
 on:
   workflow_dispatch:
@@ -43,8 +43,13 @@ jobs:
           gen title  /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf 22
           gen artist /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf 18
           gen time   /usr/share/fonts/truetype/dejavu/DejaVuSans.ttf 16
-          test -f /usr/share/fonts/truetype/noto/NotoSans-Regular.ttf
-          gen sub    /usr/share/fonts/truetype/noto/NotoSans-Regular.ttf 20
+          SUBFONT=""
+          for w in SemiBold Bold Medium Regular; do
+            if [ -f "/usr/share/fonts/truetype/noto/NotoSans-$w.ttf" ]; then SUBFONT="/usr/share/fonts/truetype/noto/NotoSans-$w.ttf"; break; fi
+          done
+          echo "Subtitle font: $SUBFONT"
+          test -n "$SUBFONT"
+          gen sub    "$SUBFONT" 18
           ls -l "$DIR"/music_font_*.c
 
       - name: Add music player, spectrum, cover and video screen
@@ -274,12 +279,21 @@ jobs:
 
           // Called once per second from the main loop.
           void Application::MusicResumeTick() {
-              constexpr int kAfterAnswerSec = 5;   // silence after the assistant finished answering
-              constexpr int kNoSpeechSec = 5;      // user touched but said nothing
+              constexpr int kAfterAnswerSec = 3;   // silence after the assistant finished answering
+              constexpr int kNoSpeechSec = 4;      // user touched but said nothing
               constexpr int kAfterVoiceSec = 30;   // user spoke, waiting for the assistant to answer
               constexpr int kIdleSec = 2;          // conversation ended / connection closed
               constexpr int kGiveUpSec = 300;
 
+              {
+                  static float cur_gain = 37.5f;
+                  auto* codec = Board::GetInstance().GetAudioCodec();
+                  const float want = (music_media::Sess().active && GetDeviceState() == kDeviceStateNotifying) ? 27.0f : 37.5f;
+                  if (codec != nullptr && want != cur_gain) {
+                      codec->SetInputGain(want);
+                      cur_gain = want;
+                  }
+              }
               {
                   constexpr int kSleepAfterSec = 30;
                   auto* bl = Board::GetInstance().GetBacklight();
@@ -319,13 +333,16 @@ jobs:
                       s.quiet_ticks = 0;
                       break;
                   case kDeviceStateListening:
-                      if (IsVoiceDetected()) {
-                          s.heard_voice = true;
-                          s.quiet_ticks = 0;
-                      } else {
-                          s.quiet_ticks++;
-                      }
-                      if (s.quiet_ticks >= (s.saw_speaking ? kAfterAnswerSec : (s.heard_voice ? kAfterVoiceSec : kNoSpeechSec))) {
+                      // heard_voice is set by the server's speech-to-text result, saw_speaking by the Speaking state:
+                      // the live voice detector is far too noisy to decide anything here.
+                      s.quiet_ticks++;
+                      if (s.heard_voice && !s.saw_speaking) {
+                          // the user said something, wait for the answer
+                          if (s.quiet_ticks >= kAfterVoiceSec) {
+                              ResumeMusicNow();
+                          }
+                      } else if (s.quiet_ticks >= (s.saw_speaking ? kAfterAnswerSec : kNoSpeechSec)) {
+                          // answer finished or nothing was said: back to the music
                           ResumeMusicNow();
                       }
                       break;
@@ -917,6 +934,15 @@ jobs:
           # ---- wake word during music: remember the song, answer, then resume ----
           s = sub(s, "    } else if (state == kDeviceStateNotifying) {\n        StopNotification();\n        BeginWakeWordInvoke(wake_word);\n",
                   "    } else if (state == kDeviceStateNotifying) {\n        InterruptMusicForChat();\n        StopNotification();\n        BeginWakeWordInvoke(wake_word);\n")
+          s = sub(s, "                    display->AddTextGlyphs(glyphs, bpp);\n                    display->SetChatMessage(\"user\", message.c_str());\n",
+                  "                    display->AddTextGlyphs(glyphs, bpp);\n                    display->SetChatMessage(\"user\", message.c_str());\n"
+                  "                    {\n                        auto& ms = music_media::Sess();\n"
+                  "                        if (ms.resume_pending) {\n                            ms.heard_voice = true;\n"
+                  "                            ms.saw_speaking = false;\n                            ms.quiet_ticks = 0;\n                        }\n                    }\n")
+          s = sub(s, "        case kDeviceStateSpeaking:\n            display->SetStatus(Lang::Strings::SPEAKING);\n",
+                  "        case kDeviceStateSpeaking:\n            display->SetStatus(Lang::Strings::SPEAKING);\n"
+                  "            if (music_media::Sess().resume_pending) {\n                music_media::Sess().saw_speaking = true;\n"
+                  "                music_media::Sess().quiet_ticks = 0;\n            }\n")
           c.write_text(s, encoding="utf-8")
 
           # ---- board: touch on the screen / boot button go through TouchChat() ----
@@ -1872,16 +1898,16 @@ jobs:
           s = ec.read_text(encoding="utf-8")
           s = sub(s, "#include <cstring>\n", "#include <cstring>\n#include <mutex>\n#include <string>\n#include <vector>\n")
           s = sub(s, "void EmoteDisplay::SetChatMessage(const char* const role, const char* const content) {\n", r"""extern "C" {
-          extern const lv_font_t music_font_sub;   // Noto Sans 20 px, generated by the workflow
+          extern const lv_font_t music_font_sub;   // Noto Sans SemiBold 18 px, generated by the workflow
           }
 
           namespace {
-          constexpr int kSubW = 250;               // wrap width (px)
-          constexpr int kSubH = 118;               // 4 lines of Noto Sans 20
-          constexpr int kSubTop = 210;
+          constexpr int kSubW = 256;               // wrap width (px)
+          constexpr int kSubH = 108;               // 4 lines of Noto Sans SemiBold 18
+          constexpr int kSubTop = 224;
           constexpr size_t kSubLines = 4;
           constexpr int kMsPerChar = 75;           // time one page stays up when the sentence needs several pages
-          constexpr gfx_coord_t kEyeShiftUp = 45;
+          constexpr gfx_coord_t kEyeShiftUp = 40;
 
           bool s_eye_shifted = false;
           gfx_coord_t s_eye_base_x = 0;
@@ -2057,6 +2083,32 @@ jobs:
                   '            HideSubtitle(emote_handle_);\n'
                   '        }\n')
           ec.write_text(s, encoding="utf-8")
+
+
+          # ---- codec: apply a new input gain immediately (needed to follow the music volume) ----
+          bh = main / "audio" / "codecs" / "box_audio_codec.h"
+          t = bh.read_text(encoding="utf-8")
+          t = sub(t, "    virtual void EnableInput(bool enable) override;\n",
+                  "    virtual void EnableInput(bool enable) override;\n    virtual void SetInputGain(float gain) override;\n")
+          bh.write_text(t, encoding="utf-8")
+          bc = main / "audio" / "codecs" / "box_audio_codec.cc"
+          t = bc.read_text(encoding="utf-8")
+          t = sub(t, "void BoxAudioCodec::EnableInput(bool enable) {",
+                  "void BoxAudioCodec::SetInputGain(float gain) {\n"
+                  "    AudioCodec::SetInputGain(gain);\n"
+                  "    if (input_enabled_ && input_dev_ != nullptr) {\n"
+                  "        esp_codec_dev_set_in_channel_gain(input_dev_, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0), gain);\n"
+                  "    }\n"
+                  "}\n\n"
+                  "void BoxAudioCodec::EnableInput(bool enable) {")
+          bc.write_text(t, encoding="utf-8")
+
+          # ---- wake word engine (AFE): explicit, more sensitive detection mode ----
+          ae = main / "audio" / "engines" / "afe_audio_engine.cc"
+          t = ae.read_text(encoding="utf-8")
+          t = sub(t, "    afe_config->wakenet_init = wake_detector_ == WakeDetector::kWakeNet;\n",
+                  "    afe_config->wakenet_init = wake_detector_ == WakeDetector::kWakeNet;\n    afe_config->wakenet_mode = DET_MODE_90;\n")
+          ae.write_text(t, encoding="utf-8")
 
           print("patched OK")
           PYEOF
