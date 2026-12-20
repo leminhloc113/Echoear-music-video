@@ -1,4 +1,4 @@
-name: Build EchoEar Music Screen (official v2.6.0) - v22 (Hi Lily, phu de chat nhieu dong, video nhu nhac, ca si cam)
+name: Build EchoEar Music Screen (official v2.6.0) - v23 (phu de chat nhieu dong label rieng, video nhu nhac, ca si cam)
 
 on:
   workflow_dispatch:
@@ -1830,23 +1830,48 @@ jobs:
           npc.write_text(s, encoding="utf-8")
 
 
-          # ---- v22: chat subtitles (multi-line, wrapped, under the cat eyes) ----
+          # ---- v23: chat subtitles in their own wrapped label under the cat eyes ----
           s = ec.read_text(encoding="utf-8")
           s = sub(s, "        } else {\n            emote_set_event_msg(emote_handle_, EMOTE_MGR_EVT_SPEAK, content);\n        }\n",
                   "        } else {\n"
                   "            emote_set_event_msg(emote_handle_, EMOTE_MGR_EVT_SPEAK, content);\n"
-                  "            // subtitle: wrap the toast label into a block below the eyes instead of a scrolling line\n"
-                  "            gfx_obj_t* sub_obj = emote_get_obj_by_name(emote_handle_, EMT_DEF_ELEM_TOAST_LABEL);\n"
+                  "            // subtitle: own label, wrapped, centred under the eyes; the scrolling top line is hidden\n"
+                  "            gfx_obj_t* sub_obj = emote_get_obj_by_name(emote_handle_, \"subtitle\");\n"
+                  "            if (sub_obj == nullptr) {\n"
+                  "                sub_obj = emote_create_obj_by_type(emote_handle_, EMOTE_OBJ_TYPE_LABEL, \"subtitle\");\n"
+                  "                if (sub_obj != nullptr) {\n"
+                  "                    emote_lock(emote_handle_);\n"
+                  "                    gfx_label_set_long_mode(sub_obj, GFX_LABEL_LONG_WRAP);\n"
+                  "                    gfx_label_set_text_align(sub_obj, GFX_TEXT_ALIGN_CENTER);\n"
+                  "                    gfx_label_set_line_spacing(sub_obj, 2);\n"
+                  "                    gfx_obj_set_size(sub_obj, 230, 104);\n"
+                  "                    gfx_obj_align(sub_obj, GFX_ALIGN_TOP_MID, 0, 222);\n"
+                  "                    emote_unlock(emote_handle_);\n"
+                  "                }\n"
+                  "                ESP_LOGI(TAG, \"subtitle label created: %p\", (void*)sub_obj);\n"
+                  "            }\n"
                   "            if (sub_obj != nullptr) {\n"
+                  "                gfx_obj_t* top_obj = emote_get_obj_by_name(emote_handle_, EMT_DEF_ELEM_TOAST_LABEL);\n"
                   "                emote_lock(emote_handle_);\n"
-                  "                gfx_label_set_long_mode(sub_obj, GFX_LABEL_LONG_WRAP);\n"
-                  "                gfx_label_set_text_align(sub_obj, GFX_TEXT_ALIGN_CENTER);\n"
-                  "                gfx_label_set_line_spacing(sub_obj, 2);\n"
-                  "                gfx_obj_set_size(sub_obj, 230, 104);\n"
-                  "                gfx_obj_align(sub_obj, GFX_ALIGN_TOP_MID, 0, 222);\n"
+                  "                if (top_obj != nullptr) {\n"
+                  "                    gfx_obj_set_visible(top_obj, false);\n"
+                  "                }\n"
+                  "                gfx_label_set_text(sub_obj, content);\n"
+                  "                gfx_obj_set_visible(sub_obj, true);\n"
                   "                emote_unlock(emote_handle_);\n"
                   "            }\n"
                   "        }\n")
+          s = sub(s, '    ESP_LOGI(TAG, "SetStatus: %s", status);\n    if (emote_handle_ && status && strlen(status) > 0) {\n',
+                  '    ESP_LOGI(TAG, "SetStatus: %s", status);\n    if (emote_handle_ && status && strlen(status) > 0) {\n'
+                  '        if (std::strcmp(status, Lang::Strings::SPEAKING) != 0) {\n'
+                  '            gfx_obj_t* sub_obj = emote_get_obj_by_name(emote_handle_, "subtitle");\n'
+                  '            if (sub_obj != nullptr) {\n'
+                  '                emote_lock(emote_handle_);\n'
+                  '                gfx_label_set_text(sub_obj, "");\n'
+                  '                gfx_obj_set_visible(sub_obj, false);\n'
+                  '                emote_unlock(emote_handle_);\n'
+                  '            }\n'
+                  '        }\n')
           ec.write_text(s, encoding="utf-8")
 
           print("patched OK")
