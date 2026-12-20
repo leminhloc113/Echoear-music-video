@@ -1,4 +1,4 @@
-name: Build EchoEar v37
+name: Build EchoEar v38
 
 on:
   workflow_dispatch:
@@ -1902,7 +1902,8 @@ jobs:
           }
 
           namespace {
-          constexpr int kSubW = 256;               // wrap width (px)
+          constexpr int kSubW = 340;               // label width (px): lines are broken by hand to follow the round screen
+          constexpr int kLineW[4] = {320, 290, 250, 190};   // max text width of line 1..4 of a page
           constexpr int kSubH = 120;               // 4 lines of Noto Sans Regular 22
           constexpr int kSubTop = 224;
           constexpr size_t kSubLines = 4;
@@ -1940,7 +1941,6 @@ jobs:
               for (auto& ch : t) {
                   if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
               }
-              const int max_w = kSubW - 8;
               std::vector<std::pair<size_t, size_t>> lines;
               size_t pos = 0;
               while (pos < t.size()) {
@@ -1948,6 +1948,7 @@ jobs:
                   if (pos >= t.size()) break;
                   size_t i = pos, wrap_end = pos, last_space = std::string::npos;
                   int w = 0;
+                  const int max_w = kLineW[lines.size() % kSubLines];
                   while (i < t.size()) {
                       const char* p = t.c_str() + i;
                       const uint32_t cp = Utf8Next(p);
@@ -1973,7 +1974,14 @@ jobs:
               std::vector<std::string> pages;
               for (size_t k = 0; k < lines.size(); k += kSubLines) {
                   const size_t last = std::min(k + kSubLines, lines.size()) - 1;
-                  pages.push_back(t.substr(lines[k].first, lines[last].second - lines[k].first));
+                  std::string page;
+                  for (size_t q = k; q <= last; ++q) {
+                      std::string ln = t.substr(lines[q].first, lines[q].second - lines[q].first);
+                      while (!ln.empty() && ln.back() == ' ') ln.pop_back();
+                      if (q > k) page += "\n";
+                      page += ln;
+                  }
+                  pages.push_back(page);
               }
               if (pages.empty()) pages.emplace_back("");
               return pages;
@@ -2187,7 +2195,7 @@ jobs:
            "(music_media::Sess().active && GetDeviceState() == kDeviceStateNotifying) ? 30.0f : 37.5f;"),
           # timings
           ("    constexpr int kAfterAnswerSec = 3;", "    constexpr int kAfterAnswerSec = 4;"),
-          ("    constexpr int kNoSpeechSec = 4;", "    constexpr int kNoSpeechSec = 4;"),
+          ("    constexpr int kNoSpeechSec = 4;", "    constexpr int kNoSpeechSec = 3;"),
           ("""            } else if (s.quiet_ticks >= (s.saw_speaking ? kAfterAnswerSec : kNoSpeechSec)) {
                           // answer finished or nothing was said: back to the music
                           ResumeMusicNow();
