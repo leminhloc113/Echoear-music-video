@@ -1,4 +1,4 @@
-name: Build EchoEar Music Screen (official v2.6.0) - v23 (phu de chat nhieu dong label rieng, video nhu nhac, ca si cam)
+name: Build EchoEar Music Screen (official v2.6.0) - v25 (doi mat len tren, phu de rong hon, video nhu nhac, ca si cam)
 
 on:
   workflow_dispatch:
@@ -1832,6 +1832,10 @@ jobs:
 
           # ---- v23: chat subtitles in their own wrapped label under the cat eyes ----
           s = ec.read_text(encoding="utf-8")
+          s = sub(s, "void EmoteDisplay::SetChatMessage(const char* const role, const char* const content) {\n",
+                  "static bool s_eye_shifted = false;\nstatic gfx_coord_t s_eye_base_x = 0;\nstatic gfx_coord_t s_eye_base_y = 0;\n"
+                  "static constexpr gfx_coord_t kEyeShiftUp = 40;\n\n"
+                  "void EmoteDisplay::SetChatMessage(const char* const role, const char* const content) {\n")
           s = sub(s, "        } else {\n            emote_set_event_msg(emote_handle_, EMOTE_MGR_EVT_SPEAK, content);\n        }\n",
                   "        } else {\n"
                   "            emote_set_event_msg(emote_handle_, EMOTE_MGR_EVT_SPEAK, content);\n"
@@ -1844,8 +1848,8 @@ jobs:
                   "                    gfx_label_set_long_mode(sub_obj, GFX_LABEL_LONG_WRAP);\n"
                   "                    gfx_label_set_text_align(sub_obj, GFX_TEXT_ALIGN_CENTER);\n"
                   "                    gfx_label_set_line_spacing(sub_obj, 2);\n"
-                  "                    gfx_obj_set_size(sub_obj, 230, 104);\n"
-                  "                    gfx_obj_align(sub_obj, GFX_ALIGN_TOP_MID, 0, 222);\n"
+                  "                    gfx_obj_set_size(sub_obj, 224, 96);\n"
+                  "                    gfx_obj_align(sub_obj, GFX_ALIGN_TOP_MID, 0, 226);\n"
                   "                    emote_unlock(emote_handle_);\n"
                   "                }\n"
                   "                ESP_LOGI(TAG, \"subtitle label created: %p\", (void*)sub_obj);\n"
@@ -1858,6 +1862,17 @@ jobs:
                   "                }\n"
                   "                gfx_label_set_text(sub_obj, content);\n"
                   "                gfx_obj_set_visible(sub_obj, true);\n"
+                  "                gfx_obj_t* eye_obj = emote_get_obj_by_name(emote_handle_, EMT_DEF_ELEM_EYE_ANIM);\n"
+                  "                if (eye_obj != nullptr) {\n"
+                  "                    gfx_coord_t ex = 0, ey = 0;\n"
+                  "                    gfx_obj_get_pos(eye_obj, &ex, &ey);\n"
+                  "                    if (!s_eye_shifted) {\n"
+                  "                        s_eye_base_x = ex;\n"
+                  "                        s_eye_base_y = ey;\n"
+                  "                        s_eye_shifted = true;\n"
+                  "                        gfx_obj_set_pos(eye_obj, s_eye_base_x, s_eye_base_y - kEyeShiftUp);\n"
+                  "                    }\n"
+                  "                }\n"
                   "                emote_unlock(emote_handle_);\n"
                   "            }\n"
                   "        }\n")
@@ -1869,6 +1884,11 @@ jobs:
                   '                emote_lock(emote_handle_);\n'
                   '                gfx_label_set_text(sub_obj, "");\n'
                   '                gfx_obj_set_visible(sub_obj, false);\n'
+                  '                gfx_obj_t* eye_obj = emote_get_obj_by_name(emote_handle_, EMT_DEF_ELEM_EYE_ANIM);\n'
+                  '                if (eye_obj != nullptr && s_eye_shifted) {\n'
+                  '                    gfx_obj_set_pos(eye_obj, s_eye_base_x, s_eye_base_y);\n'
+                  '                    s_eye_shifted = false;\n'
+                  '                }\n'
                   '                emote_unlock(emote_handle_);\n'
                   '            }\n'
                   '        }\n')
