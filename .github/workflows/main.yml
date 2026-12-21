@@ -1,4 +1,4 @@
-name: Build EchoEar v43
+name: Build EchoEar v44
 
 on:
   workflow_dispatch:
@@ -3192,13 +3192,82 @@ jobs:
               return Join(Percent(Numbers(Split(s))));
           }
 
+          // --- Ghep cac cau chi gom mot so ngan ("13,", "16,", "33,") vao cau truoc de ca day so hien tren mot man hinh ---
+          inline std::string TailDigits(const std::string& s) {
+              std::vector<std::string> tk;
+              size_t p = 0;
+              while (p < s.size()) {
+                  size_t q = s.find(' ', p);
+                  if (q == std::string::npos) q = s.size();
+                  if (q > p) tk.push_back(s.substr(p, q - p));
+                  p = q + 1;
+              }
+              size_t n = tk.size(), k = n;
+              std::string digits, tailp;
+              while (k > 0) {
+                  std::string w = tk[k - 1];
+                  std::string pu;
+                  while (!w.empty() && (w.back() == ',' || w.back() == '.' || w.back() == ';')) { pu.insert(pu.begin(), w.back()); w.pop_back(); }
+                  const char* d = DigitWord(w);
+                  if (!d) break;
+                  if (k == n) tailp = pu; else if (!pu.empty()) break;
+                  digits.insert(0, d);
+                  k--;
+              }
+              if (n - k < 2) return s;
+              std::string out;
+              for (size_t i = 0; i < k; i++) { out += tk[i]; out += " "; }
+              return out + digits + tailp;
+          }
+
+          inline bool ShortNumberChunk(const std::string& s) {
+              int digits = 0;
+              for (char c : s) {
+                  if (c >= '0' && c <= '9') digits++;
+                  else if (c != ',' && c != '.' && c != ';' && c != ' ') return false;
+              }
+              return digits >= 1 && digits <= 3;
+          }
+
+          inline std::string Merge(const std::string& cur, long long now_us) {
+              static std::string last, nums;
+              static bool in_nums = false;
+              static long long last_us = 0;
+              std::string res = cur;
+              const bool fresh = (now_us - last_us) < 9000000LL;
+              if (fresh && ShortNumberChunk(cur) && (in_nums || (!last.empty() && last.back() == ','))) {
+                  std::string c = cur;
+                  while (!c.empty() && (c.back() == ',' || c.back() == '.' || c.back() == ';' || c.back() == ' ')) c.pop_back();
+                  while (!c.empty() && c.front() == ' ') c.erase(c.begin());
+                  if (!in_nums) {
+                      std::string t = TailDigits(last);
+                      size_t sp = t.rfind(' ');
+                      std::string tok = (sp == std::string::npos) ? t : t.substr(sp + 1);
+                      while (!tok.empty() && (tok.back() == ',' || tok.back() == '.' || tok.back() == ';')) tok.pop_back();
+                      bool alld = !tok.empty();
+                      for (char ch : tok) if (ch < '0' || ch > '9') alld = false;
+                      nums = alld ? tok : std::string();
+                      in_nums = true;
+                  }
+                  if (!nums.empty()) nums += " ";
+                  nums += c;
+                  res = nums;
+              } else {
+                  in_nums = false;
+                  nums.clear();
+              }
+              last = res;
+              last_us = now_us;
+              return res;
+          }
+
           }  // namespace vifix""", encoding="utf-8")
 
           p = main / "display" / "emote_display.cc"
           t = p.read_text(encoding="utf-8")
           old = "s_pages = PaginateSubtitle(content);"
           assert t.count(old) == 1, "subtitle patch failed"
-          t = t.replace(old, "s_pages = PaginateSubtitle(vifix::FixSubtitle(content ? content : \"\").c_str());")
+          t = t.replace(old, "s_pages = PaginateSubtitle(vifix::Merge(vifix::FixSubtitle(content ? content : \"\"), (long long)esp_timer_get_time()).c_str());")
           inc = '#include "gfx.h"\n'
           assert t.count(inc) == 1, "include patch failed"
           t = t.replace(inc, inc + '#include "vi_subtitle_fix.h"\n')
