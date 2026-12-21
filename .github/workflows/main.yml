@@ -1,4 +1,4 @@
-name: Build EchoEar v42
+name: Build EchoEar v43
 
 on:
   workflow_dispatch:
@@ -3126,15 +3126,69 @@ jobs:
               return false;
           }
 
+          // "kh\xc3\xb4ng"->0, "m\xe1\xbb\x99t"->1 ... "ch\xc3\xadn"->9
+          inline const char* DigitWord(std::string w) {
+              if (w.empty()) return nullptr;
+              if (w[0] >= 'A' && w[0] <= 'Z') w[0] = (char)(w[0] - 'A' + 'a');
+              static const char* D[][2] = {
+                  {"kh\xc3\xb4ng","0"},{"m\xe1\xbb\x99t","1"},{"hai","2"},{"ba","3"},{"b\xe1\xbb\x91n","4"},
+                  {"n\xc4\x83m","5"},{"s\xc3\xa1u","6"},{"b\xe1\xba\xa3y","7"},{"t\xc3\xa1m","8"},{"ch\xc3\xadn","9"},
+              };
+              for (auto& d : D) if (w == d[0]) return d[1];
+              return nullptr;
+          }
+
+          // "Nhan: a b c, d e" / "Cac so: a b - c d - e f"  (moi nhom chi gom chu so) -> chu so.
+          // " - " giua cac nhom duoc doi thanh khoang trang de ca day so hien tren mot man hinh.
+          inline bool LabelNumbers(const std::string& s, std::string& out) {
+              size_t c = s.find(':');
+              if (c == std::string::npos || c > 48) return false;
+              std::string rest = s.substr(c + 1);
+              size_t b = rest.find_first_not_of(" \t");
+              if (b == std::string::npos) return false;
+              size_t e = rest.find_last_not_of(" \t.,;!?");
+              if (e == std::string::npos || e < b) return false;
+              std::string tail = rest.substr(e + 1);
+              rest = rest.substr(b, e - b + 1);
+              std::vector<std::string> toks;
+              size_t p = 0;
+              while (p < rest.size()) {
+                  size_t q = rest.find(' ', p);
+                  if (q == std::string::npos) q = rest.size();
+                  if (q > p) toks.push_back(rest.substr(p, q - p));
+                  p = q + 1;
+              }
+              std::string res, cur, sep;
+              int words = 0;
+              auto flush = [&]() {
+                  if (cur.empty()) return;
+                  if (!res.empty()) res += sep;
+                  res += cur; cur.clear();
+              };
+              for (auto& t : toks) {
+                  if (t == "-") { flush(); sep = " "; continue; }
+                  bool comma = !t.empty() && t.back() == ',';
+                  std::string base = comma ? t.substr(0, t.size() - 1) : t;
+                  const char* d = DigitWord(base);
+                  if (!d) return false;
+                  cur += d; words++;
+                  if (comma) { flush(); sep = ", "; }
+              }
+              flush();
+              if (words < 2) return false;
+              out = s.substr(0, c + 1) + " " + res + tail;
+              return true;
+          }
+
           inline std::string FixSubtitle(const std::string& s) {
               std::string out;
               if (LeadNumber(s, out)) {
-                  // phan con lai sau "so:" van duoc xu ly binh thuong
                   size_t c = out.find(':');
                   if (c != std::string::npos && c + 1 < out.size())
                       return out.substr(0, c + 1) + " " + Join(Percent(Numbers(Split(out.substr(c + 1)))));
                   return out;
               }
+              if (LabelNumbers(s, out)) return out;
               return Join(Percent(Numbers(Split(s))));
           }
 
