@@ -1,4 +1,4 @@
-name: Build EchoEar v44
+name: Build EchoEar v46
 
 on:
   workflow_dispatch:
@@ -3229,10 +3229,40 @@ jobs:
               return digits >= 1 && digits <= 3;
           }
 
-          inline std::string Merge(const std::string& cur, long long now_us) {
+          // Mot cau co day so cach nhau bang " - " (vd "Cac so trung la khong tam - 13 - 16 - 33 - 36 - 43.") -> chi hien "08 13 16 33 36 43"
+          inline std::string DashRow(const std::string& s) {
+              std::vector<std::string> parts;
+              size_t p = 0;
+              while (true) {
+                  size_t q = s.find(" - ", p);
+                  if (q == std::string::npos) { parts.push_back(s.substr(p)); break; }
+                  parts.push_back(s.substr(p, q - p));
+                  p = q + 3;
+              }
+              if (parts.size() < 4) return s;
+              std::string row;
+              for (size_t i = 1; i < parts.size(); i++) {
+                  std::string t = parts[i];
+                  while (!t.empty() && (t.back() == ',' || t.back() == '.' || t.back() == ';' || t.back() == ' ')) t.pop_back();
+                  if (t.empty() || t.size() > 3) return s;
+                  for (char ch : t) if (ch < '0' || ch > '9') return s;
+                  row += (i > 1 ? " " : "") + t;
+              }
+              std::string head = TailDigits(parts[0] + ",");
+              size_t sp = head.rfind(' ');
+              std::string tok = (sp == std::string::npos) ? head : head.substr(sp + 1);
+              while (!tok.empty() && (tok.back() == ',' || tok.back() == '.' || tok.back() == ';')) tok.pop_back();
+              if (tok.empty()) return s;
+              for (char ch : tok) if (ch < '0' || ch > '9') return s;
+              return tok + " " + row;
+          }
+
+          inline std::string Merge(const std::string& cur0, long long now_us) {
               static std::string last, nums;
               static bool in_nums = false;
               static long long last_us = 0;
+              const std::string cur = DashRow(cur0);
+              if (cur != cur0) { in_nums = false; nums.clear(); last = cur; last_us = now_us; return cur; }
               std::string res = cur;
               const bool fresh = (now_us - last_us) < 9000000LL;
               if (fresh && ShortNumberChunk(cur) && (in_nums || (!last.empty() && last.back() == ','))) {
@@ -3255,6 +3285,7 @@ jobs:
               } else {
                   in_nums = false;
                   nums.clear();
+                  if (!cur.empty() && cur.back() == ',') res = TailDigits(cur);
               }
               last = res;
               last_us = now_us;
