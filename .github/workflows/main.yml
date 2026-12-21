@@ -1,4 +1,4 @@
-name: Build EchoEar v38
+name: Build EchoEar v40
 
 on:
   workflow_dispatch:
@@ -2796,6 +2796,316 @@ jobs:
           u.write_text(t, encoding="utf-8")
 
           print("patched OK")
+          PYEOF
+
+      - name: Subtitle fix (number words to digits on screen)
+        shell: bash
+        working-directory: src
+        run: |
+          python3 - <<'PYEOF'
+          import pathlib
+          main = pathlib.Path("main")
+          (main / "display" / "vi_subtitle_fix.h").write_text(r"""// vi_subtitle_fix.h - doi phu de de HIEN THI: moi so doc bang chu -> chu so.
+          //   "hai muoi phan tram" -> "20%"      "tam bon hai bay" -> "8427"
+          //   "mot nghin nam tram" -> "1500"     "ngay hai muoi mot thang muoi hai" -> "ngay 21 thang 12"
+          // Giong noi van doc bang chu nhu server gui; chi chu hien tren man hinh duoc doi.
+          // Khong co ham nao co the sai khi gap chu thuong: chi doi khi cum tu dung ngu phap so.
+          #pragma once
+          #include <string>
+          #include <vector>
+
+          namespace vifix {
+
+          struct Tok { std::string core, trail; };
+
+          inline std::string Low(std::string s) {
+              if (!s.empty() && s[0] >= 'A' && s[0] <= 'Z') s[0] = s[0] - 'A' + 'a';
+              return s;
+          }
+          inline bool IsTrailCh(char c) { return c == '.' || c == ',' || c == ';' || c == ':' || c == '!' || c == '?'; }
+
+          inline int Digit(const std::string& w0) {
+              static const char* d[] = {"không", "một", "hai", "ba", "bốn", "năm", "sáu", "bảy", "tám", "chín"};
+              const std::string w = Low(w0);
+              for (int i = 0; i < 10; i++) if (w == d[i]) return i;
+              return -1;
+          }
+          inline bool InList(const std::string& w0, const char* const* l, size_t n) {
+              const std::string w = Low(w0);
+              for (size_t i = 0; i < n; i++) if (w == l[i]) return true;
+              return false;
+          }
+          inline bool IsMark(const std::string& w) {
+              static const char* l[] = {"mười", "mươi", "trăm", "nghìn", "ngàn", "triệu", "tỷ", "lẻ", "linh"};
+              return InList(w, l, sizeof(l) / sizeof(l[0]));
+          }
+          inline bool IsSpec(const std::string& w) {
+              static const char* l[] = {"mốt", "lăm", "tư"};
+              return InList(w, l, sizeof(l) / sizeof(l[0]));
+          }
+          inline bool IsPrefix(const std::string& w) {
+              static const char* l[] = {"ngày", "tháng", "số", "chương", "điều", "khoản", "mục", "nhóm", "thứ", "hạng", "lớp", "tầng", "quý", "đợt", "bước"};
+              return InList(w, l, sizeof(l) / sizeof(l[0]));
+          }
+          inline bool IsUnit(const std::string& w) {
+              static const char* l[] = {"đồng", "đô", "giờ", "phút", "giây", "ngày", "tháng", "tuổi", "lần", "người", "tấn", "ki", "mét", "lít", "độ"};
+              return InList(w, l, sizeof(l) / sizeof(l[0]));
+          }
+          inline bool IsDecimalStr(const std::string& s) {
+              bool dig = false;
+              for (char c : s) {
+                  if (c >= '0' && c <= '9') dig = true;
+                  else if (c != ',' && c != '.') return false;
+              }
+              return dig && s.back() >= '0' && s.back() <= '9';
+          }
+
+          // Co phai tu thuoc cum so (co ngu canh truoc de loai "tu van", "hang tram"...)?
+          inline bool IsNumTok(const std::string& w, const std::string& prev) {
+              if (Digit(w) >= 0) return true;
+              if (Low(w) == "phẩy") return true;
+              if (IsMark(w)) return true;
+              const std::string l = Low(w);
+              if (l == "mốt" || l == "lăm") return true;
+              if (l == "tư") {   // "hai muoi tu", "mot tram le tu" - khong phai "tu van", "thu tu"
+                  const std::string p = Low(prev);
+                  return p == "mươi" || p == "trăm" || p == "lẻ" || p == "linh";
+              }
+              return false;
+          }
+
+          inline std::string Fmt(long long v) {
+              std::string s = std::to_string(v);
+              if (v < 10000) return s;
+              std::string o;
+              int c = 0;
+              for (int i = (int)s.size() - 1; i >= 0; i--) {
+                  o.insert(o.begin(), s[i]);
+                  if (++c % 3 == 0 && i > 0) o.insert(o.begin(), '.');
+              }
+              return o;
+          }
+
+          // Ngu phap so tieng Viet (khong co "phay"). Tra ve false neu khong dung ngu phap.
+          inline bool ParseGrammar(const std::vector<std::string>& w, long long& out) {
+              if (w.empty()) return false;
+              const std::string first = Low(w[0]);
+              if (Digit(first) < 0 && first != "mười") return false;
+              long long total = 0, group = 0, pending = 0;
+              bool hasPending = false;
+              std::string prev, lastBig;   // lastBig: nghin/trieu/ty vua chot
+              bool lastWasTram = false;
+              for (size_t i = 0; i < w.size(); i++) {
+                  const std::string t = Low(w[i]);
+                  const int d = Digit(t);
+                  if (d >= 0) {
+                      if (Digit(prev) >= 0 || IsSpec(prev)) return false;      // hai chu so lien nhau khong co tu so o giua
+                      pending = d; hasPending = true; lastWasTram = false;
+                  } else if (t == "mốt") {
+                      if (Low(prev) != "mươi") return false;
+                      pending = 1; hasPending = true;
+                  } else if (t == "lăm") {
+                      if (Low(prev) != "mươi" && Low(prev) != "mười") return false;
+                      pending = 5; hasPending = true;
+                  } else if (t == "tư") {
+                      const std::string p = Low(prev);
+                      if (p != "mươi" && p != "trăm" && p != "lẻ" && p != "linh") return false;
+                      pending = 4; hasPending = true;
+                  } else if (t == "mười") {
+                      if (!prev.empty() && Low(prev) != "trăm" && Low(prev) != "lẻ" && Low(prev) != "nghìn" && Low(prev) != "ngàn" && Low(prev) != "triệu" && Low(prev) != "tỷ") return false;
+                      group += 10; pending = 0; hasPending = false;
+                  } else if (t == "mươi") {
+                      if (Digit(prev) < 2) return false;
+                      group += pending * 10; pending = 0; hasPending = false;
+                  } else if (t == "trăm") {
+                      if (Digit(prev) < 0) return false;
+                      group += pending * 100; pending = 0; hasPending = false; lastWasTram = true;
+                  } else if (t == "lẻ" || t == "linh") {
+                      if (!IsMark(prev) || (Low(prev) != "trăm" && Low(prev) != "nghìn" && Low(prev) != "ngàn" && Low(prev) != "triệu" && Low(prev) != "tỷ")) return false;
+                      if (i + 1 >= w.size() || Digit(w[i + 1]) < 0) return false;
+                  } else if (t == "nghìn" || t == "ngàn" || t == "triệu" || t == "tỷ") {
+                      if (!(Digit(prev) >= 0 || IsSpec(prev) || Low(prev) == "mươi" || Low(prev) == "trăm" || Low(prev) == "mười")) return false;
+                      const long long mul = t == "tỷ" ? 1000000000LL : (t == "triệu" ? 1000000LL : 1000LL);
+                      total += (group + pending) * mul;
+                      group = pending = 0; hasPending = false; lastBig = t; lastWasTram = false;
+                  } else {
+                      return false;
+                  }
+                  prev = w[i];
+              }
+              if (lastWasTram) {}   // "mot tram" -> 100
+              long long tail = pending;
+              // noi tat: "ba tram hai" = 320, "mot trieu hai" = 1.200.000
+              if (hasPending && w.size() >= 2) {
+                  const std::string before = Low(w[w.size() - 2]);
+                  if (before == "trăm") tail = pending * 10;
+                  else if (before == "nghìn" || before == "ngàn") tail = pending * 100;
+                  else if (before == "triệu") tail = pending * 100000;
+                  else if (before == "tỷ") tail = pending * 100000000LL;
+              }
+              out = total + group + tail;
+              return true;
+          }
+
+          inline std::string DigitsOf(const std::vector<std::string>& w) {
+              std::string d;
+              for (auto& t : w) d += char('0' + Digit(t));
+              return d;
+          }
+
+          inline bool AllDigits(const std::vector<std::string>& w) {
+              for (auto& t : w) if (Digit(t) < 0) return false;
+              return !w.empty();
+          }
+
+          inline bool ParseDecimal(const std::vector<std::string>& w, std::string& out) {
+              size_t p = w.size();
+              for (size_t i = 0; i < w.size(); i++) if (Low(w[i]) == "phẩy") { p = i; break; }
+              std::vector<std::string> L(w.begin(), w.begin() + p), R;
+              if (p < w.size()) R.assign(w.begin() + p + 1, w.end());
+              for (auto& r : R) if (Low(r) == "phẩy") return false;
+              if (L.empty()) return false;
+              std::string ls;
+              long long v;
+              if (AllDigits(L)) ls = DigitsOf(L);
+              else if (ParseGrammar(L, v)) ls = std::to_string(v);
+              else return false;
+              if (p == w.size()) { out = ls; return true; }
+              if (R.empty()) return false;
+              std::string rs;
+              if (AllDigits(R)) rs = DigitsOf(R);
+              else if (ParseGrammar(R, v)) rs = std::to_string(v);
+              else return false;
+              out = ls + "," + rs;
+              return true;
+          }
+
+          inline std::vector<Tok> Split(const std::string& s) {
+              std::vector<Tok> v;
+              size_t i = 0, n = s.size();
+              while (i < n) {
+                  while (i < n && s[i] == ' ') i++;
+                  if (i >= n) break;
+                  size_t j = i;
+                  while (j < n && s[j] != ' ') j++;
+                  std::string w = s.substr(i, j - i), tr;
+                  while (!w.empty() && IsTrailCh(w.back())) { tr.insert(tr.begin(), w.back()); w.pop_back(); }
+                  v.push_back({w, tr});
+                  i = j;
+              }
+              return v;
+          }
+
+          inline std::string Join(const std::vector<Tok>& v) {
+              std::string s;
+              for (size_t i = 0; i < v.size(); i++) {
+                  if (i) s += ' ';
+                  s += v[i].core + v[i].trail;
+              }
+              return s;
+          }
+
+          // Doi cac cum so doc bang chu thanh chu so.
+          inline std::vector<Tok> Numbers(const std::vector<Tok>& t) {
+              std::vector<Tok> out;
+              const size_t n = t.size();
+              size_t i = 0;
+              while (i < n) {
+                  const std::string prev = i ? t[i - 1].core : std::string();
+                  if (!IsNumTok(t[i].core, prev) || Low(t[i].core) == "phẩy") { out.push_back(t[i++]); continue; }
+                  size_t j = i + 1;
+                  while (j < n && t[j - 1].trail.empty() && IsNumTok(t[j].core, t[j - 1].core)) j++;
+                  std::vector<std::string> w;
+                  for (size_t k = i; k < j; k++) w.push_back(t[k].core);
+                  const std::string tr = t[j - 1].trail;
+                  const bool whole = (i == 0 && j == n);
+                  const std::string nextW = j < n ? t[j].core : std::string();
+                  const bool unitAfter = j < n && (IsUnit(nextW) || (Low(nextW) == "phần" && j + 1 < n && Low(t[j + 1].core) == "trăm"));
+                  const bool prefBefore = i > 0 && IsPrefix(prev) && t[i - 1].trail.empty();
+
+                  bool hasMark = false, hasComma = false;
+                  for (auto& x : w) { if (IsMark(x) || IsSpec(x)) hasMark = true; if (Low(x) == "phẩy") hasComma = true; }
+                  std::string num, lead;
+                  bool done = false, formatted = false;
+
+                  if (hasComma || hasMark) {
+                      if (ParseDecimal(w, num)) done = true;
+                      else if (Low(w[0]) == "năm" && w.size() > 1) {     // "nam hai nghin ..." : "nam" la tu chi nam
+                          std::vector<std::string> rest(w.begin() + 1, w.end());
+                          if (ParseDecimal(rest, num)) { lead = w[0]; done = true; }
+                      }
+                      if (!done) {                                   // "... muoi hai nam hai khong hai sau": tach o chu "nam" (chi nam)
+                          for (size_t q = 1; q + 1 < w.size() && !done; q++) {
+                              if (Low(w[q]) != "năm") continue;
+                              std::vector<std::string> a(w.begin(), w.begin() + q), b(w.begin() + q + 1, w.end());
+                              std::string na, nb;
+                              if (!ParseDecimal(a, na) || na.find(',') != std::string::npos) continue;
+                              if (AllDigits(b)) { if (b.size() < 4) continue; nb = DigitsOf(b); }
+                              else if (!ParseDecimal(b, nb)) continue;
+                              else if (nb.find(',') == std::string::npos) nb = Fmt(std::stoll(nb));
+                              long long v = std::stoll(na);
+                              out.push_back({Fmt(v), ""});
+                              out.push_back({w[q], ""});
+                              num = nb;
+                              done = formatted = true;
+                          }
+                      }
+                      if (done && !formatted && !hasComma && num.find(',') == std::string::npos) {
+                          long long v = std::stoll(num);
+                          num = Fmt(v);
+                      }
+                  } else {                                   // toan chu so
+                      const size_t m = w.size();
+                      if (m == 5 && Low(w[0]) == "năm") {
+                          lead = w[0];
+                          num = DigitsOf(std::vector<std::string>(w.begin() + 1, w.end())); done = true;
+                      } else if (whole && m >= 2) { num = DigitsOf(w); done = true; }
+                      else if (m >= 4) { num = DigitsOf(w); done = true; }
+                      else if (m == 1 && (unitAfter || prefBefore)) { num = DigitsOf(w); done = true; }
+                  }
+                  if (done) {
+                      if (!lead.empty()) out.push_back({lead, ""});
+                      out.push_back({num, tr});
+                  } else {
+                      for (size_t k = i; k < j; k++) out.push_back(t[k]);
+                  }
+                  i = j;
+              }
+              return out;
+          }
+
+          // "<so> phan tram" -> "<so>%"
+          inline std::vector<Tok> Percent(const std::vector<Tok>& t) {
+              std::vector<Tok> out;
+              for (size_t k = 0; k < t.size(); k++) {
+                  const bool isPT = Low(t[k].core) == "phần" && t[k].trail.empty() && k + 1 < t.size() && Low(t[k + 1].core) == "trăm";
+                  if (isPT && !out.empty() && IsDecimalStr(out.back().core) && out.back().trail.empty()) {
+                      out.back().core += "%";
+                      out.back().trail = t[k + 1].trail;
+                      k++;
+                      continue;
+                  }
+                  out.push_back(t[k]);
+              }
+              return out;
+          }
+
+          inline std::string FixSubtitle(const std::string& s) {
+              return Join(Percent(Numbers(Split(s))));
+          }
+
+          }  // namespace vifix""", encoding="utf-8")
+
+          p = main / "display" / "emote_display.cc"
+          t = p.read_text(encoding="utf-8")
+          old = "s_pages = PaginateSubtitle(content);"
+          assert t.count(old) == 1, "subtitle patch failed"
+          t = t.replace(old, "s_pages = PaginateSubtitle(vifix::FixSubtitle(content ? content : \"\").c_str());")
+          inc = '#include "gfx.h"\n'
+          assert t.count(inc) == 1, "include patch failed"
+          t = t.replace(inc, inc + '#include "vi_subtitle_fix.h"\n')
+          p.write_text(t, encoding="utf-8")
+          print("subtitle fix OK")
           PYEOF
 
       - name: Build
