@@ -1,4 +1,4 @@
-name: Build EchoEar v40
+name: Build EchoEar v42
 
 on:
   workflow_dispatch:
@@ -3090,7 +3090,51 @@ jobs:
               return out;
           }
 
+          // tra ve chu so neu w la so dem 1..20 (viet bang chu), nguoc lai nullptr
+          inline const char* NumWord(std::string w) {
+              if (w.empty()) return nullptr;
+              if (w[0] >= 'A' && w[0] <= 'Z') w[0] = (char)(w[0] - 'A' + 'a');
+              static const char* K[][2] = {
+                  {"m\xe1\xbb\x99t","1"},{"hai","2"},{"ba","3"},{"b\xe1\xbb\x91n","4"},{"n\xc4\x83m","5"},
+                  {"s\xc3\xa1u","6"},{"b\xe1\xba\xa3y","7"},{"t\xc3\xa1m","8"},{"ch\xc3\xadn","9"},
+                  {"m\xc6\xb0\xe1\xbb\x9di","10"},
+                  {"m\xc6\xb0\xe1\xbb\x9di m\xe1\xbb\x99t","11"},{"m\xc6\xb0\xe1\xbb\x9di hai","12"},
+                  {"m\xc6\xb0\xe1\xbb\x9di ba","13"},{"m\xc6\xb0\xe1\xbb\x9di b\xe1\xbb\x91n","14"},
+                  {"m\xc6\xb0\xe1\xbb\x9di l\xc4\x83m","15"},{"m\xc6\xb0\xe1\xbb\x9di s\xc3\xa1u","16"},
+                  {"m\xc6\xb0\xe1\xbb\x9di b\xe1\xba\xa3y","17"},{"m\xc6\xb0\xe1\xbb\x9di t\xc3\xa1m","18"},
+                  {"m\xc6\xb0\xe1\xbb\x9di ch\xc3\xadn","19"},{"hai m\xc6\xb0\xc6\xa1i","20"},
+              };
+              for (auto& k : K) if (w == k[0]) return k[1];
+              return nullptr;
+          }
+
+          // "Mot." / "Muoi hai," (ca cau chi la so)  hoac  "Mot: Tieu de..." (so dung dau + dau hai cham)
+          inline bool LeadNumber(const std::string& s, std::string& out) {
+              size_t b = s.find_first_not_of(" \t");
+              if (b == std::string::npos) return false;
+              size_t colon = s.find(':', b);
+              if (colon != std::string::npos && colon - b <= 24) {
+                  std::string w = s.substr(b, colon - b);
+                  while (!w.empty() && w.back() == ' ') w.pop_back();
+                  const char* d = NumWord(w);
+                  if (d) { out = std::string(d) + ":" + s.substr(colon + 1); return true; }
+              }
+              size_t e = s.find_last_not_of(" \t.,;:!");
+              if (e == std::string::npos || e < b) return false;
+              const char* d = NumWord(s.substr(b, e - b + 1));
+              if (d) { out = std::string(d) + s.substr(e + 1); return true; }
+              return false;
+          }
+
           inline std::string FixSubtitle(const std::string& s) {
+              std::string out;
+              if (LeadNumber(s, out)) {
+                  // phan con lai sau "so:" van duoc xu ly binh thuong
+                  size_t c = out.find(':');
+                  if (c != std::string::npos && c + 1 < out.size())
+                      return out.substr(0, c + 1) + " " + Join(Percent(Numbers(Split(out.substr(c + 1)))));
+                  return out;
+              }
               return Join(Percent(Numbers(Split(s))));
           }
 
